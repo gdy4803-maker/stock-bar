@@ -174,7 +174,8 @@ class KlineBar:
     close: float
     high: float
     low: float
-    volume: float
+    volume: float          # 腾讯 A 股日线为手；Alpha158 引擎会按 100 股/手换算
+    amount: float = 0.0    # 成交额(元)；接口不带时按 close*volume*100 估算
 
 
 @dataclass(slots=True)
@@ -908,6 +909,18 @@ def fetch_minutes(code: str, timeout: float = 4.0) -> MinuteSeries | None:
 
 
 # ---------------- K线 ----------------
+def _kline_amount(code: str, close: float, volume: float) -> float:
+    """估算腾讯日线成交额(元)。
+
+    腾讯 qfqday 行通常只有 6 列，没有成交额；A 股 volume 单位为手，
+    按 100 股/手折算。仅为 VWAP0 等因子提供一致的量价口径，不是逐笔真值。
+    """
+    if close <= 0 or volume <= 0:
+        return 0.0
+    shares = volume * 100.0 if str(code).startswith(("sh", "sz", "bj")) else volume
+    return float(close) * float(shares)
+
+
 def _fetch_kline_one(code: str, period: str = "day", count: int = 320,
                      timeout: float = 6.0) -> list[KlineBar]:
     """单个腾讯代码的 K 线；code 必须与接口返回的 key 完全一致。"""
@@ -937,11 +950,15 @@ def _fetch_kline_one(code: str, period: str = "day", count: int = 320,
             o, c, h, l = (float(row[1]), float(row[2]),
                           float(row[3]), float(row[4]))
             v = float(row[5])
+            amt = float(row[6]) if len(row) >= 7 and row[6] not in (None, "") else 0.0
         except (TypeError, ValueError):
             continue
         if min(o, c, h, l) <= 0:
             continue
-        bars.append(KlineBar(date=d, open=o, close=c, high=h, low=l, volume=v))
+        if amt <= 0:
+            amt = _kline_amount(code, c, v)
+        bars.append(KlineBar(date=d, open=o, close=c, high=h, low=l,
+                             volume=v, amount=amt))
     bars.sort(key=lambda b: b.date)
     return bars
 
@@ -1648,15 +1665,20 @@ def select_stocks(check: int = 60, strategies=None, on_progress=None):
 
 
 def market_snapshot(min_pct: float = 4.0, min_amount: float = 2e8,
-                    limit: int = 400, timeout: float = 15.0):
+                    limit: int = 400, timeout: float = 15.0,
+                    max_pages: int = 3):
     """全市场 A 股快照(按涨幅降序): 主用新浪排行接口, 失败退回东财。
 
     新浪: Market_Center.getHQNodeData(node=hs_a, sort=changepercent) 80条/页。
+    max_pages 默认 3 页，保持原“收盘选股”的轻量初筛；Alpha158 全市场扫描
+    传 max_pages=80、min_pct=-100、min_amount=0。
     """
     out = []
+    seen = set()
+    pages = max(1, min(int(max_pages), 100))
     # ---- 主源: 新浪全市场排行 ----
     try:
-        for page in (1, 2, 3):
+        for page in range(1, pages + 1):
             url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
                    "Market_Center.getHQNodeData?page=%d&num=80&sort=changepercent&asc=0"
                    "&node=hs_a&symbol=&_s_r_a=page" % page)
@@ -1678,7 +1700,11 @@ def market_snapshot(min_pct: float = 4.0, min_amount: float = 2e8,
                     continue
                 if price <= 0 or pct < min_pct or amount < min_amount:
                     continue
-                out.append({"code": str(r.get("symbol") or ""),
+                code = str(r.get("symbol") or "")
+                if not code or code in seen:
+                    continue
+                seen.add(code)
+                out.append({"code": code,
                             "name": str(r.get("name") or ""),
                             "price": price, "pct": pct, "amount": amount,
                             "volume": float(r.get("volume") or 0) / 100.0})
@@ -1690,48 +1716,66 @@ def market_snapshot(min_pct: float = 4.0, min_amount: float = 2e8,
         out.sort(key=lambda x: x["pct"], reverse=True)
         return out[:limit]
     # ---- 兜底: 东财 ----
-    return _snapshot_eastmoney(min_pct, min_amount, limit, timeout)
+    return _snapshot_eastmoney(min_pct, min_amount, limit, timeout,
+                               max_pages=max_pages)
 
 
-def _snapshot_eastmoney(min_pct, min_amount, limit, timeout):
-    url = ("https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=600&po=1&np=1"
-           "&fltt=2&invt=2&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23&fid=f3"
-           "&fields=f2,f3,f5,f6,f12,f13,f14")
-    req = urllib.request.Request(url, headers={
-        "User-Agent": HEADERS["User-Agent"], "Referer": "https://quote.eastmoney.com/"})
-    raw = None
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read()
-            break
-        except Exception:
-            import time as _t
-            _t.sleep(0.8 * (attempt + 1))
-    if raw is None:
-        return []
-    try:
-        rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {}).get("diff")) or []
-    except Exception:
-        return []
+def market_snapshot_all(timeout: float = 15.0, limit: int = 6000,
+                        max_pages: int = 80):
+    """全市场快照，不做涨幅/成交额过滤；供 Alpha158 全市场打分使用。"""
+    return market_snapshot(min_pct=-100.0, min_amount=0.0, limit=limit,
+                           timeout=timeout, max_pages=max_pages)
+
+
+def _snapshot_eastmoney(min_pct, min_amount, limit, timeout, max_pages=1):
     out = []
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
+    seen = set()
+    pages = max(1, min(int(max_pages), 100))
+    for pn in range(1, pages + 1):
+        url = ("https://push2.eastmoney.com/api/qt/clist/get?pn=%d&pz=600&po=1&np=1"
+               "&fltt=2&invt=2&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23&fid=f3"
+               "&fields=f2,f3,f5,f6,f12,f13,f14" % pn)
+        req = urllib.request.Request(url, headers={
+            "User-Agent": HEADERS["User-Agent"], "Referer": "https://quote.eastmoney.com/"})
+        raw = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    raw = r.read()
+                break
+            except Exception:
+                import time as _t
+                _t.sleep(0.8 * (attempt + 1))
+        if raw is None:
+            break
         try:
-            pct = float(r.get("f3") or 0)
-            amount = float(r.get("f6") or 0)
-            price = float(r.get("f2") or 0)
-        except (TypeError, ValueError):
-            continue
-        if price <= 0 or pct < min_pct or amount < min_amount:
-            continue
-        num = str(r.get("f12") or "")
-        mkt = str(r.get("f13") or "0")
-        code = ("sh" if mkt == "1" else "sz") + num
-        out.append({"code": code, "name": str(r.get("f14") or num),
-                    "price": price, "pct": pct, "amount": amount,
-                    "volume": float(r.get("f5") or 0)})
+            rows = ((json.loads(raw.decode("utf-8", "replace")).get("data") or {}).get("diff")) or []
+        except Exception:
+            break
+        if not rows:
+            break
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            try:
+                pct = float(r.get("f3") or 0)
+                amount = float(r.get("f6") or 0)
+                price = float(r.get("f2") or 0)
+            except (TypeError, ValueError):
+                continue
+            if price <= 0 or pct < min_pct or amount < min_amount:
+                continue
+            num = str(r.get("f12") or "")
+            mkt = str(r.get("f13") or "0")
+            code = ("sh" if mkt == "1" else "sz") + num
+            if code in seen:
+                continue
+            seen.add(code)
+            out.append({"code": code, "name": str(r.get("f14") or num),
+                        "price": price, "pct": pct, "amount": amount,
+                        "volume": float(r.get("f5") or 0)})
+        if len(out) >= limit:
+            break
     out.sort(key=lambda x: x["pct"], reverse=True)
     return out[:limit]
 

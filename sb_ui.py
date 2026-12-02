@@ -15,7 +15,7 @@ from tkinter import messagebox, ttk
 
 import sb_data as D
 from sb_theme import (KEY_COLOR, apply_dark_titlebar, center_on_bar,
-                      draw_round_rect, focus_window, force_topmost)
+                      draw_round_rect, focus_window, force_topmost, set_topmost)
 from sb_widgets import (CanvasButton, Segmented, SizeHandle, Slider, Switch,
                         make_entry, setup_ttk)
 
@@ -1133,6 +1133,7 @@ class InfoCard:
 # ---------------- 对话框基类 ----------------
 class BaseDialog:
     key = ""
+    follow_app_topmost = False      # True: 窗口置顶跟随主程序设置(测试可关)
 
     def __init__(self, app, title, width, height, min_size=(620, 460)):
         self.app = app
@@ -1148,7 +1149,9 @@ class BaseDialog:
         self.win.withdraw()
         self.win.title(title)
         self.win.configure(bg=self.pal["panel"])
-        self.win.attributes("-topmost", True)
+        self._dialog_topmost = (bool(app.cfg.get("topmost", True))
+                                if type(self).follow_app_topmost else True)
+        self.win.attributes("-topmost", self._dialog_topmost)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         w, h = int(width * self.S), int(height * self.S)
         bx, by, bw, bh = app.bar_rect()
@@ -1171,7 +1174,8 @@ class BaseDialog:
         self.win.update_idletasks()
         apply_dark_titlebar(self.win, self.pal.get("name") == "dark")
         self.apply_window_opacity()
-        force_topmost(self.win)
+        if self._dialog_topmost:
+            force_topmost(self.win)
         self.win.lift()
         self.win.focus_force()
         focus_window(self.win)      # OS 层焦点, 输入框/快捷键才可用
@@ -1194,6 +1198,15 @@ class BaseDialog:
         """外观设置变更后的统一入口；子类可覆盖并重绘自定义画布。"""
         self.pal = self.app.pal
         self.apply_window_opacity()
+        if type(self).follow_app_topmost:
+            want = bool(self.app.cfg.get("topmost", True))
+            if want != bool(getattr(self, "_dialog_topmost", True)):
+                self._dialog_topmost = want
+                try:
+                    self.win.attributes("-topmost", want)
+                    set_topmost(self.win, want)
+                except tk.TclError:
+                    pass
 
     # ---- 窗口缩放: 由系统原生边框处理, 这里只做回调分发 ----
     def set_resize_handler(self, on_resize=None, on_release=None):
@@ -1231,7 +1244,8 @@ class BaseDialog:
     def raise_(self):
         try:
             self.win.deiconify()
-            force_topmost(self.win)
+            if self._dialog_topmost:
+                force_topmost(self.win)
             self.win.lift()
             self.win.focus_force()
             focus_window(self.win)
@@ -1311,6 +1325,7 @@ class SettingsWindow(BaseDialog):
         self._build_support(left)
         self._build_repo(left)
         self._build_market(right)
+        self._build_alpha158(right)
         self._build_fees(right)
         self._build_ai(right)
         self._build_shortcuts(right)
@@ -1654,8 +1669,81 @@ class SettingsWindow(BaseDialog):
         tk.Label(r, text="简洁版不含分时图", bg=pal["panel_alt"], fg=pal["faint"],
                  font=self.fonts.tiny()).pack(side="left", padx=(10, 0))
 
-    # ---- 交易手续费 ----
-    _FEE_WAN = ("stock_rate", "fund_rate", "stamp_rate")
+    # ---- Alpha158 每日数据 ----
+    def _build_alpha158(self, parent):
+        pal, S = self.pal, self.S
+        sec = self.section(parent, "Alpha158 数据")
+        r = self.row(sec, "自动更新")
+        self.alpha_auto_sw = Switch(r, bool(self.app.cfg.get("alpha_auto_enabled", True)),
+                                    self._set_alpha_auto, pal, S)
+        self.alpha_auto_sw.pack(side="left", pady=2)
+        tk.Label(r, text="每个交易日 %s（程序需运行）" % self.app.cfg.get("alpha_auto_time", "16:00"),
+                 bg=pal["panel_alt"], fg=pal["faint"],
+                 font=self.fonts.tiny()).pack(side="left", padx=(10, 0))
+        r = self.row(sec, "立即执行")
+        self.alpha_job_btn = CanvasButton(r, "更新数据并选股", self._run_alpha_now, pal,
+                                          self.fonts, kind="primary", width=128, height=32,
+                                          scale=S, bg=pal["panel_alt"])
+        self.alpha_job_btn.pack(side="left")
+        self.alpha_job_status = tk.Label(sec, text="", bg=pal["panel_alt"], fg=pal["faint"],
+                                         font=self.fonts.tiny(), anchor="w", justify="left",
+                                         wraplength=int(300 * S))
+        self.alpha_job_status.pack(fill="x", padx=int(8 * S), pady=(5, 0))
+        tk.Label(sec, text="先同步日线，数据库有当天数据才生成 picks；约 10–20 分钟。",
+                 bg=pal["panel_alt"], fg=pal["faint"], font=self.fonts.tiny(),
+                 anchor="w", justify="left", wraplength=int(300 * S)).pack(
+            fill="x", padx=int(8 * S), pady=(2, 10))
+        self.refresh_alpha_status()
+
+    def _set_alpha_auto(self, value):
+        self.app.cfg["alpha_auto_enabled"] = bool(value)
+        self._apply()
+        self.refresh_alpha_status()
+
+    def _run_alpha_now(self):
+        ok = self.app.start_alpha158_update("manual")
+        if not ok:
+            self.refresh_alpha_status()
+            try:
+                job = self.app.alpha_job
+                if job.is_running:
+                    self.alpha_job_status.config(text="任务正在运行，请等当前任务结束。",
+                                                 fg=self.pal["accent"])
+                elif job.state.get("status") == "error":
+                    self.alpha_job_status.config(text="启动失败：" + str(job.state.get("message") or ""),
+                                                 fg=self.pal["warn"])
+            except Exception:
+                pass
+            return
+        self.refresh_alpha_status()
+
+    def refresh_alpha_status(self):
+        try:
+            job = getattr(self.app, "alpha_job", None)
+            state = dict(getattr(job, "state", {}) or {})
+            status = str(state.get("status") or "idle")
+            if state.get("running") or status == "running":
+                text = str(state.get("stage") or "正在更新数据…")
+                color = self.pal["accent"]
+            elif status == "success":
+                text = "上次成功 %s · 信号日 %s · 入选 %s 只" % (
+                    state.get("last_success") or state.get("last_run") or "--",
+                    state.get("signal_date") or "--", state.get("picks_count") or 0)
+                color = self.pal["text_dim"]
+            elif status == "no_data":
+                text = str(state.get("message") or "今日没有新数据，未生成 picks。")
+                color = self.pal["warn"]
+            elif status == "error":
+                text = "失败：" + str(state.get("message") or "未知错误")
+                color = self.pal["warn"]
+            else:
+                text = "尚未运行"
+                color = self.pal["faint"]
+            self.alpha_job_status.config(text=text, fg=color)
+        except Exception:
+            pass
+
+
 
     def _fmt_fee(self, key):
         try:
@@ -2327,6 +2415,10 @@ class HelpWindow(BaseDialog):
         self._bullet(sec, "涨跌配色：红涨绿跌 / 绿涨红跌。")
         self._bullet(sec, "持仓显示：金额 / 涨幅；也可以单击行情条中间段快速切换。")
         self._bullet(sec, "详情卡：简洁（不含分时图）/ 详细（分时、买卖一、OHLC、量额）。")
+        self._sub(sec, "Alpha158 数据")
+        self._bullet(sec, "自动更新：每个交易日 16:00 自动同步日线并重跑 picks；程序需保持运行。")
+        self._bullet(sec, "立即执行：手动点击“更新数据并选股”，先 sync，确认数据库有当天数据才 select。")
+        self._bullet(sec, "任务日志：程序目录 alpha158_job.log；失败会保留旧 picks，不静默覆盖。")
         self._sub(sec, "交易手续费")
         self._bullet(sec, "股票佣金、ETF 佣金、卖出印花税；持仓窗口按这里的费率自动估算费用。")
         self._sub(sec, "AI 研判")
@@ -2351,7 +2443,7 @@ class HelpWindow(BaseDialog):
 
     # ---- 06 持仓 ----
     def _build_holdings(self, parent):
-        sec = self._card(parent, "06", "持仓设置（模拟盘）")
+        sec = self._card(parent, "06", "持仓设置（手工模拟盘）")
         self._p(sec, "这里只是本地模拟记账，不连接券商、不会下单。交易对象来自自选股列表与已有持仓；"
                      "新股票请先加入自选。")
         self._step(sec, 1, "右键菜单「持仓设置…」，或按 Ctrl+H 打开。")
@@ -2365,6 +2457,25 @@ class HelpWindow(BaseDialog):
         self._bullet(sec, "「删除所选记录」可撤销误录的成交，持仓与盈亏会立即重算。")
         self._bullet(sec, "两个列表之间的横条可上下拖动，窗口大小与布局会自动记住。")
         self._bullet(sec, "空表会显示「暂无持仓」或「暂无成交记录」，不是加载失败。")
+        self._sub(sec, "2.1.2 多算法模拟盘（Alpha158 / 算法 A / DUAL-1）")
+        self._bullet(sec, "右键菜单「多算法模拟盘…」或 Ctrl+Shift+M 打开；旧「策略模拟盘 / 双动量模拟盘」"
+                          "窗口已下线，Ctrl+Shift+P / Ctrl+Shift+D 改为打开本窗口并选中算法 A / DUAL-1。")
+        self._bullet(sec, "三套独立账本、现金、持仓、成交、股票池互不影响；同一代码可被不同算法分别持有，"
+                          "不合并、不净额、不共享现金。")
+        self._bullet(sec, "各算法独立股票池：Alpha158 自动跟随当日 picks；算法 A 首次从自选+旧持仓迁移，"
+                          "之后在「股票池」按钮里手工维护；DUAL-1 固定 9 只 ETF 只读。")
+        self._bullet(sec, "算法 A 买入复用「狙击点位」：每日按日 K 生成理想买入/二次买入区并锁定，"
+                          "盘中进入区间才买；跌破止损当日计划作废。")
+        self._bullet(sec, "涨停买不进、跌停卖不出、停牌、资金不足 1 手、T+1 不可卖、持仓已满、"
+                          "不在股票池等都会写入拒单，用来评估算法为什么没成交。")
+        self._bullet(sec, "自动卖出：跌破止损清仓；到止盈 1 卖一半（仅 1 手则清仓）；到止盈 2 清仓；"
+                          "止盈 1 后止损上移到成本价。")
+        self._bullet(sec, "DUAL-1 每月首个交易日按上一交易日收盘算 12 个月动量；6 只风险 ETF 取前 2 名、"
+                          "各 47.5%；风险资产无正动量时买黄金/国债中动量最强的一只，95%；15% 移动止损。")
+        self._bullet(sec, "窗口顶部显示总资产/可用/持仓市值/浮动盈亏/累计收益/收益率；"
+                          "底部统计已平仓胜率、盈亏比、最大回撤、平均持仓天数与 MFE/MAE。")
+        self._bullet(sec, "「启动/暂停」只影响当前选中会话；「重置账本」会二次确认并清空该会话；"
+                          "「保存配置」保存单笔金额/比例、最大持仓、止损、持有日。")
 
     # ---- 07 卡片与 AI ----
     def _build_cards(self, parent):
@@ -2541,6 +2652,9 @@ class HelpWindow(BaseDialog):
                 ("Ctrl+Shift+S", "打开设置"),
                 ("Ctrl+M", "管理自选股"),
                 ("Ctrl+H", "持仓设置"),
+                ("Ctrl+Shift+M", "多算法模拟盘（Alpha158 / 算法 A / DUAL-1）"),
+                ("Ctrl+Shift+P", "打开多算法模拟盘并选中算法 A"),
+                ("Ctrl+Shift+D", "打开多算法模拟盘并选中 DUAL-1"),
                 ("Ctrl+C", "复制当前行情（需先点一下行情条）"),
                 ("F5", "重新加载 config.json"),
                 ("← / → / ↑ / ↓", "切换上一只 / 下一只自选"),

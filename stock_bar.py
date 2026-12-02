@@ -43,6 +43,9 @@ except ImportError:  # pragma: no cover - 仅 Windows
 import sb_data as D
 import sb_detail
 import sb_ui
+import sb_alpha158
+import sb_multi
+import alpha158_job
 from sb_theme import (Fonts, KEY_COLOR, Screen, darken, draw_round_rect,
                       enable_dpi_awareness, focus_window, force_topmost,
                       insert_below, lighten, mix, palette, sample_screen_rect,
@@ -51,7 +54,7 @@ from sb_widgets import MenuPopup
 
 APP_NAME = "股票智能选股悬浮窗"
 APP_NAME_EN = "StockPick"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.3"
 REPO_URL = "https://github.com/gdy4803-maker/stock-bar"
 
 if getattr(sys, "frozen", False):
@@ -88,6 +91,27 @@ DEFAULT_CONFIG = {
     "window_opacity": 1.0,    # 所有弹窗/详细窗口不透明度 0.40 ~ 1.0
     "pnl_display": "money",   # 行情条持仓段显示: money=当日盈亏金额 | pct=涨幅
     "dock_taskbar": False,    # True=嵌入任务栏(左), 拖动只在任务栏内滑动
+    "alpha_auto_enabled": True,       # 交易日收盘后自动 sync + select
+    "alpha_auto_time": "16:00",       # 自动执行时间（程序需保持运行）
+    "alpha_auto_last_date": "",       # 自动任务已完成/跳过的日期
+    "alpha_last_job": {},             # 最近一次 Alpha158 任务结果
+    "paper": {                # 2.0.2 策略模拟盘（算法 A）
+        "init_cash": 30000.0,
+        "max_positions": 5,
+        "per_trade_pct": 20.0,
+        "max_single_pct": 50.0,
+        "allow_secondary": True,
+        "auto_sell": True,
+        "breakeven_after_tp1": True,
+        "slippage_bps": 0.0,
+        "exclude_st": True,
+    },
+    "dual": {                 # 2.0.3 双动量模拟盘（DUAL-1，独立账本）
+        "init_cash": 30000.0,
+        "top_n": 2,
+        "stop_pct": 15.0,
+        "slippage_bps": 10.0,
+    },
 }
 
 INPUT_BG = "#0B0C10"
@@ -108,6 +132,9 @@ def _default_config() -> dict:
     cfg["stocks"] = list(DEFAULT_CONFIG["stocks"])
     cfg["holdings"] = {}
     cfg["fees"] = dict(DEFAULT_CONFIG["fees"])
+    cfg["paper"] = dict(DEFAULT_CONFIG["paper"])
+    cfg["dual"] = dict(DEFAULT_CONFIG["dual"])
+    cfg["alpha_last_job"] = {}
     return cfg
 
 
@@ -175,6 +202,63 @@ def normalize_config(raw: dict | None) -> dict:
     if cfg.get("theme") not in ("dark", "light"):
         cfg["theme"] = "dark"
     cfg["dock_taskbar"] = bool(cfg.get("dock_taskbar", False))
+    cfg["alpha_auto_enabled"] = bool(cfg.get("alpha_auto_enabled", True))
+    raw_time = str(cfg.get("alpha_auto_time") or "16:00").strip()
+    try:
+        hh, mm = [int(x) for x in raw_time.split(":")[:2]]
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            cfg["alpha_auto_time"] = "%02d:%02d" % (hh, mm)
+        else:
+            cfg["alpha_auto_time"] = "16:00"
+    except Exception:
+        cfg["alpha_auto_time"] = "16:00"
+    raw_last = str(cfg.get("alpha_auto_last_date") or "")
+    cfg["alpha_auto_last_date"] = raw_last[:10] if len(raw_last) >= 10 else ""
+    last_job = cfg.get("alpha_last_job")
+    cfg["alpha_last_job"] = dict(last_job) if isinstance(last_job, dict) else {}
+    paper = dict(DEFAULT_CONFIG["paper"])
+    raw_paper = cfg.get("paper")
+    if isinstance(raw_paper, dict):
+        paper.update(raw_paper)
+    try:
+        paper["init_cash"] = max(1000.0, float(paper.get("init_cash", 30000.0)))
+    except (TypeError, ValueError):
+        paper["init_cash"] = 30000.0
+    try:
+        paper["max_positions"] = max(1, min(20, int(paper.get("max_positions", 5))))
+    except (TypeError, ValueError):
+        paper["max_positions"] = 5
+    for key, default, lo, hi in (
+            ("per_trade_pct", 20.0, 5.0, 100.0),
+            ("max_single_pct", 50.0, 10.0, 100.0),
+            ("slippage_bps", 0.0, 0.0, 50.0)):
+        try:
+            paper[key] = max(lo, min(hi, float(paper.get(key, default))))
+        except (TypeError, ValueError):
+            paper[key] = default
+    for key in ("allow_secondary", "auto_sell", "breakeven_after_tp1", "exclude_st"):
+        paper[key] = bool(paper.get(key, DEFAULT_CONFIG["paper"][key]))
+    cfg["paper"] = paper
+    dual = dict(DEFAULT_CONFIG["dual"])
+    raw_dual = cfg.get("dual")
+    if isinstance(raw_dual, dict):
+        dual.update(raw_dual)
+    try:
+        dual["init_cash"] = max(1000.0, float(dual.get("init_cash", 30000.0)))
+    except (TypeError, ValueError):
+        dual["init_cash"] = 30000.0
+    try:
+        dual["top_n"] = max(1, min(2, int(dual.get("top_n", 2))))
+    except (TypeError, ValueError):
+        dual["top_n"] = 2
+    for key, default, lo, hi in (
+            ("stop_pct", 15.0, 5.0, 30.0),
+            ("slippage_bps", 10.0, 0.0, 50.0)):
+        try:
+            dual[key] = max(lo, min(hi, float(dual.get(key, default))))
+        except (TypeError, ValueError):
+            dual[key] = default
+    cfg["dual"] = dual
     pos = cfg.get("window_pos")
     if not (isinstance(pos, dict) and isinstance(pos.get("x"), (int, float))
             and isinstance(pos.get("y"), (int, float))):
@@ -586,12 +670,15 @@ class StockBar:
         self.index_code = ""
         self._detail_names: dict[str, str] = {}
         self.pal = palette(self.cfg["theme"], self.cfg["cn_colors"])
+        self.multi = sb_multi.MultiPaper(self)
         self._dialogs: dict[str, object] = {}
         self._q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
         self._gen = 0
         self._last_msg_at = time.time()      # 看门狗: 最近一次收到取数线程消息的时间
+        self._alpha_auto_next_try = 0.0       # 自动任务失败后的重试时间
+        self.alpha_job = alpha158_job.Alpha158Job(self, notify=self._on_alpha_job_state)
         self._auction: dict[str, list] = {}  # 集合竞价采样 {code: [(时间戳, 虚拟撮合价), ...]}
         self._auction_prev: dict[str, float] = {}   # 存档里的昨收(行情为空时兜底)
         self._score_weights = None         # 训练出的评分权重(无则用启发式)
@@ -702,6 +789,10 @@ class StockBar:
         self.input.bind("<Control-Shift-S>", lambda e: self.open_settings())
         self.input.bind("<Control-m>", lambda e: self.open_manage())
         self.input.bind("<Control-h>", lambda e: self.open_holdings())
+        self.input.bind("<Control-Shift-P>", lambda e: self.open_multi("algo_a"))
+        self.input.bind("<Control-Shift-D>", lambda e: self.open_multi("dual1"))
+        self.input.bind("<Control-Shift-A>", lambda e: self.open_alpha158())
+        self.input.bind("<Control-Shift-M>", lambda e: self.open_multi())
         self.input.bind("<Control-c>", lambda e: self.copy_quotes())
         self.input.bind("<F5>", lambda e: self.reload_config())
         self.input.bind("<F1>", lambda e: self.open_help())
@@ -716,6 +807,7 @@ class StockBar:
         self._restart_worker()
         self._after_queue = self.root.after(100, self._poll_queue)
         self._after_mouse = self.root.after(100, self._poll_mouse)
+        self._after_alpha = self.root.after(30000, self._alpha_schedule_tick)
         self.root.after(60, self._startup_pulse)
 
     # ---------- 基础 ----------
@@ -1295,6 +1387,11 @@ class StockBar:
         for c in (self.cfg.get("holdings") or {}):
             if c and c not in codes:
                 codes.append(c)   # 持仓但不在自选的也要拉行情
+        paper = getattr(self, "multi", None)
+        if paper is not None:
+            for c in paper.watch_codes():
+                if c and c not in codes:
+                    codes.append(c)   # 多算法三会话池/持仓统一订阅
         if self.index_code and self.index_code not in codes:
             codes.append(self.index_code)
         interval = max(0.5, float(self.cfg["interval_seconds"]))
@@ -1381,6 +1478,8 @@ class StockBar:
                         self._on_minutes(code, series)
                     elif kind == "update_check":
                         self._on_update_check(payload[0])
+                    elif kind == "alpha158_job":
+                        self._apply_alpha_job_state(payload[0])
                     elif kind == "update_stage":
                         self._update_stage = payload[0]
                         dlg = self._dialogs.get("settings")
@@ -1408,6 +1507,11 @@ class StockBar:
 
     def _on_data(self, quotes: dict):
         self.quotes.update(quotes)
+        try:
+            if self.multi is not None:
+                self.multi.on_quotes(quotes)
+        except Exception as exc:
+            self._log("多算法模拟盘处理行情异常: %r" % (exc,))
         self._collect_auction(quotes)
         self._save_auction_data()        # 9:25 后静默存盘(每天一次)
         self._backfill_labels()          # 收盘后补当日涨跌标签(训练用)
@@ -1808,8 +1912,12 @@ class StockBar:
             {"type": "cmd", "label": "管理自选股…", "shortcut": "Ctrl+M", "command": self.open_manage},
             {"type": "cmd", "label": "自选强弱排序…", "command": self.open_strength},
             {"type": "cmd", "label": "收盘选股…", "command": self.open_select},
+            {"type": "cmd", "label": "Alpha158 低波5 选股…", "shortcut": "Ctrl+Shift+A",
+             "command": self.open_alpha158},
             {"type": "cmd", "label": "当日异动扫描…", "command": self.open_scan},
             {"type": "cmd", "label": "持仓设置…", "shortcut": "Ctrl+H", "command": self.open_holdings},
+            {"type": "cmd", "label": "多算法模拟盘…", "shortcut": "Ctrl+Shift+M",
+             "command": self.open_multi},
         ]
         stock_items = []
         for code in self.pick_codes:
@@ -1891,6 +1999,95 @@ class StockBar:
         self.save_config()
         self._restart_worker()
 
+    # ---------- Alpha158 每日数据任务 ----------
+    def _on_alpha_job_state(self, state: dict):
+        """后台任务线程 -> Tk 队列（不能直接碰任何控件）。"""
+        try:
+            self._q.put(("alpha158_job", dict(state)))
+        except Exception:
+            pass
+
+    def _apply_alpha_job_state(self, state: dict):
+        if not isinstance(state, dict):
+            return
+        dlg = self._dialogs.get("settings")
+        if dlg is not None and hasattr(dlg, "refresh_alpha_status"):
+            dlg.refresh_alpha_status()
+        if state.get("running"):
+            return
+        today = time.strftime("%Y-%m-%d")
+        job_day = str(state.get("today") or today)
+        status = str(state.get("status") or "")
+        reason = str(state.get("reason") or "")
+        if reason == "auto" and status in ("success", "no_data"):
+            self.cfg["alpha_auto_last_date"] = job_day
+        if reason == "auto" and status == "error":
+            # 网络/数据源临时失败：释放当天占位，10 分钟后由内置定时器再试
+            self.cfg["alpha_auto_last_date"] = ""
+            self._alpha_auto_next_try = time.time() + 600
+        try:
+            keys = ("status", "ok", "message", "last_run", "last_success",
+                    "signal_date", "universe", "picks_count", "reason")
+            self.cfg["alpha_last_job"] = {k: state.get(k) for k in keys}
+            self.save_config()
+        except Exception:
+            pass
+        self._log("Alpha158 任务 %s: %s" % (status, state.get("message") or ""))
+        if status == "success":
+            win = self._dialogs.get("alpha158")
+            if win is not None:
+                try:
+                    win.refresh()
+                except Exception:
+                    pass
+
+    def _alpha_schedule_minutes(self) -> int:
+        raw = str(self.cfg.get("alpha_auto_time") or "16:00")
+        try:
+            hh, mm = [int(x) for x in raw.split(":")[:2]]
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                return hh * 60 + mm
+        except Exception:
+            pass
+        return 16 * 60
+
+    def _alpha_schedule_tick(self):
+        """内置定时器：只在交易日到点后触发一次；程序退出则不会运行。"""
+        try:
+            if self.cfg.get("alpha_auto_enabled", True) and not self.alpha_job.is_running:
+                now = time.localtime()
+                today = time.strftime("%Y-%m-%d", now)
+                if now.tm_wday < 5 and now.tm_hour * 60 + now.tm_min >= self._alpha_schedule_minutes():
+                    if self.cfg.get("alpha_auto_last_date") != today and time.time() >= self._alpha_auto_next_try:
+                        if not self.start_alpha158_update("auto"):
+                            self._alpha_auto_next_try = time.time() + 600
+        except Exception as exc:
+            self._log("Alpha158 定时任务检查异常: %r" % (exc,))
+        try:
+            self._after_alpha = self.root.after(30000, self._alpha_schedule_tick)
+        except tk.TclError:
+            self._after_alpha = None
+
+    def start_alpha158_update(self, reason: str = "manual") -> bool:
+        """设置页/定时器共用入口。返回 False 表示已有任务或前置检查失败。"""
+        job = getattr(self, "alpha_job", None)
+        if job is None:
+            return False
+        if job.is_running:
+            return False
+        win = self._dialogs.get("alpha158")
+        if win is not None and getattr(win, "_busy", False):
+            self._log("Alpha158 窗口正在选股，跳过本次任务")
+            return False
+        ok = job.start(reason)
+        if ok and reason == "auto":
+            # 先占住当天，防止任务跑到一半退出程序后，下次启动又启动一份 sync
+            self.cfg["alpha_auto_last_date"] = time.strftime("%Y-%m-%d")
+            self.save_config()
+        if not ok:
+            self._log("Alpha158 任务启动失败: %s" % (job.state.get("message") or ""))
+        return ok
+
     def toggle_topmost(self):
         self.cfg["topmost"] = not bool(self.cfg["topmost"])
         self.apply_settings()
@@ -1950,6 +2147,31 @@ class StockBar:
 
     def open_holdings(self):
         self._open_dialog("holdings", lambda: sb_ui.HoldingsWindow(self))
+
+    def open_paper(self):
+        # 兼容旧快捷键：算法 A 已并入多算法模拟盘
+        self.open_multi("algo_a")
+
+    def open_dual(self):
+        # 兼容旧快捷键：DUAL-1 已并入多算法模拟盘
+        self.open_multi("dual1")
+
+    def open_alpha158(self):
+        self._open_dialog("alpha158", lambda: sb_alpha158.Alpha158Window(self))
+
+    def open_multi(self, sid: str | None = None):
+        if self.multi is None:
+            self.multi = sb_multi.MultiPaper(self)
+        win = self._dialogs.get("multi")
+        if win is not None:
+            try:
+                if sid:
+                    win.select_session(sid)
+                win.raise_()
+                return
+            except Exception:
+                self._dialogs.pop("multi", None)
+        self._open_dialog("multi", lambda: sb_multi.MultiPaperWindow(self, sid))
 
     def _open_dialog(self, key: str, factory):
         win = self._dialogs.get(key)
@@ -2123,7 +2345,7 @@ class StockBar:
 
     # ---------- 启动/退出 ----------
     def _cancel_pollers(self):
-        for attr in ("_after_queue", "_after_mouse"):
+        for attr in ("_after_queue", "_after_mouse", "_after_alpha"):
             aid = getattr(self, attr, None)
             if aid:
                 try:
