@@ -15,28 +15,6 @@
 
 ---
 
-## 📁 目录结构（先看这里）
-
-根目录只放**程序源码**和**运行时数据**，其他内容已经分到子目录：
-
-| 目录 | 放什么 |
-|---|---|
-| `backtests/` | 历史回测 CSV、Markdown 报告和净值曲线 |
-| `docs/` | 研究/验收报告、Release 文案、目录说明 |
-| `packaging/specs/` | PyInstaller 打包配置 |
-| `scripts/` | 启动脚本、嵌入式工具脚本 |
-| `tests/fixtures/` | 回归测试夹具 |
-| `tools/` | 开发、回归、发布辅助脚本 |
-| `release/` | 对外发布包（当前保留 2.1.5） |
-| `data/alpha158_p1_data/` | Alpha158 训练/回测数据 |
-| `github-repo/` | GitHub 同步镜像 |
-
-更完整的说明见 [`docs/README.md`](docs/README.md)。
-
-> 根目录的 `stock_bar.py`、`sb_*.py`、`alpha158_*.py` 是平铺导入的源码；`config.json`、`alpha158_live.sqlite`、模型和行情文件是程序运行时读取的文件。这两类不要搬进子目录，否则程序会找不到模块或数据。
-
----
-
 ## 🎯 为什么选择 StockPick
 
 | | StockPick | 传统行情软件 |
