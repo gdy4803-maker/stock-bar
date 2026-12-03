@@ -21,7 +21,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='股票智能选股悬浮窗V2.0.3',
+    name='股票智能选股悬浮窗V2.2.0',
     icon='assets/logo.ico',
     debug=False,
     bootloader_ignore_signals=False,
@@ -43,7 +43,7 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name='股票智能选股悬浮窗V2.0.3',
+    name='股票智能选股悬浮窗V2.2.0',
 )
 
 
