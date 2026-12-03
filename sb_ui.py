@@ -67,11 +67,22 @@ def _load_support_photo(app, name="support.png", target=None):
     """加载赞赏码图片: 优先用内嵌 base64(不依赖外部文件), 找不到才退回 assets/。
 
     深色主题自动用反色版(白色码点), 跟随界面背景。
+    同一主题/尺寸的 PhotoImage 缓存到 app，设置页重复打开不再解码。
     """
+    inverted = (getattr(app, "pal", {}).get("name", "") == "dark")
+    cache = getattr(app, "_support_photo_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            app._support_photo_cache = cache
+        except Exception:
+            pass
+    key = (bool(inverted), int(target or 0))
+    if key in cache:
+        return cache[key]
     photo = None
     try:
         import sb_support_img
-        inverted = (getattr(app, "pal", {}).get("name", "") == "dark")
         photo = sb_support_img.get_photo(inverted=inverted)
     except Exception:
         photo = None
@@ -97,6 +108,7 @@ def _load_support_photo(app, name="support.png", target=None):
         factor = max(1, int(round(photo.width() / float(target))))
         if factor > 1:
             photo = photo.subsample(factor, factor)
+    cache[key] = photo
     return photo
 
 
@@ -792,14 +804,20 @@ class InfoCard:
             self._draw_chart(c, p, q, color, soft)
             self._chart_hit = (pad, p["chart"] - int(4 * S),
                                w - pad, p["chart"] + int(68 * S))
-            phase = auction_phase()
+            series = self.series
+            session = (getattr(series, "session", None) or D.session_of(q.code)) if series \
+                else D.session_of(q.code)
+            phase = auction_phase() if session == "a" else ""
             if phase == "auction":
                 # 竞价进行中: 右端是实时时间(而不是固定的 09:25)
                 t1, t2 = "09:15", time.strftime("%H:%M")
             elif phase:
                 t1, t2 = "09:15", "09:25"
             else:
-                t1, t2 = "09:30", "15:00"      # 分时横轴固定交易时段(同花顺式)
+                # 分时横轴按该市场真实时段(同花顺式): A 股 9:30–15:00, 港股 9:30–16:00,
+                # 美股按实际北京时间(夏令时 21:30–04:00 / 冬令时 22:30–05:00)
+                first = series.points[0][0] if series and series.points else ""
+                t1, t2 = D.session_range(session, first)
             c.create_text(pad, p["time"] + 8 * S, text=t1, anchor="w",
                           fill=pal["faint"], font=fonts.tiny())
             c.create_text(w - pad, p["time"] + 8 * S, text=t2, anchor="e",
@@ -862,12 +880,13 @@ class InfoCard:
 
         # 页脚
         c.create_line(pad, p["fdiv"], w - pad, p["fdiv"], fill=pal["border_soft"])
-        state = D.session_state(q.time)
+        state = D.session_state_any(q.time, q.code)
         y = p["foot"] + 7 * S
-        c.create_text(pad, y, text=D.fmt_quote_time(q.time), anchor="w",
+        t_txt = D.fmt_quote_time_disp(q.time, q.code)
+        c.create_text(pad, y, text=t_txt, anchor="w",
                       fill=pal["faint"], font=fonts.tiny())
         if state:
-            tx = pad + fonts.tiny().measure(D.fmt_quote_time(q.time)) + 8 * S
+            tx = pad + fonts.tiny().measure(t_txt) + 8 * S
             c.create_oval(tx, y - 2.5 * S, tx + 5 * S, y + 2.5 * S,
                           fill=pal["accent"] if state == "交易中" else pal["faint"], outline="")
             c.create_text(tx + 8 * S, y, text=state, anchor="w", fill=pal["faint"],
@@ -1005,7 +1024,8 @@ class InfoCard:
                           anchor="s", fill=pal["text_dim"], font=fonts.tiny())
 
     def _draw_chart(self, c, p, q, color, soft):
-        if auction_phase():
+        # 集合竞价只对 A 股(北京时间 9:15–9:30) 有意义; 美股/港股在此时刻是正常行情, 不能画成竞价图
+        if D.session_of(q.code) == "a" and auction_phase():
             self._draw_auction(c, p, q, color, soft)      # 竞价时段: 显示竞价走势图
             return
         pal = self.app.pal
@@ -1047,18 +1067,13 @@ class InfoCard:
             step = len(pts) / 180.0
             pts = [pts[min(len(pts) - 1, int(i * step))] for i in range(180)]
 
-        def _xmin(t):
-            """HH:MM -> 交易分钟序(9:30=0, 11:30=120, 13:00=120, 15:00=240)。"""
-            try:
-                hh, mm = int(t[:2]), int(t[3:5])
-            except Exception:
-                return 0
-            mins = hh * 60 + mm
-            if mins <= 11 * 60 + 30:
-                return max(0, mins - (9 * 60 + 30))
-            if mins < 13 * 60:
-                return 120                        # 午休压缩
-            return min(240, 120 + mins - (13 * 60))
+        session = getattr(series, "session", None) or D.session_of(series.code)
+        total_min = D.SESSION_MINUTES.get(session, 240)
+        first_label = pts[0][0] if pts else ""
+
+        def _xmin(t, i=0):
+            """-> 交易分钟序; A股/港股按钟点(午休压缩), 美股按相对开盘的分钟数(夏令时自动适应)。"""
+            return D.minute_pos(t, session, i, first_label)
 
         if len(pts) < 2:
             # 集合竞价/刚开盘只有 1 个点: 画一个点即可, 直接 create_line 会因坐标不足抛异常
@@ -1082,10 +1097,10 @@ class InfoCard:
             dev = max(abs(prev) * 0.002, 0.01)
         dev *= 1.18
         lo, hi = prev - dev, prev + dev
-        # X 按时间映射到固定 9:30–15:00(未到的时间留白)
+        # X 按交易分钟映射到固定时段(未到的时间留白)
         coords = []
-        for t, v in pts:
-            px = x1 + (x2 - x1) * (_xmin(t) / 240.0)
+        for i, (t, v) in enumerate(pts):
+            px = x1 + (x2 - x1) * (_xmin(t, i) / float(total_min))
             py = y2 - (v - lo) / (hi - lo) * (y2 - y1)
             coords += [px, py]
         last_x = coords[-2]
@@ -1134,6 +1149,8 @@ class InfoCard:
 class BaseDialog:
     key = ""
     follow_app_topmost = False      # True: 窗口置顶跟随主程序设置(测试可关)
+    remember_geometry = True        # 统一记忆窗口位置/大小; 自定义几何的窗口可关闭
+    build_before_show = False       # True: 子类构建完控件后再调用 _reveal_window()
 
     def __init__(self, app, title, width, height, min_size=(620, 460)):
         self.app = app
@@ -1156,6 +1173,10 @@ class BaseDialog:
         w, h = int(width * self.S), int(height * self.S)
         bx, by, bw, bh = app.bar_rect()
         center_on_bar(self.win, bx, by, bw, bh, w, h, app.screen)
+        self._geom_key = str(self.key or type(self).__name__.lower())
+        self._geom_min = (int(min_size[0] * self.S), int(min_size[1] * self.S))
+        if self.remember_geometry:
+            self._restore_window_geometry()
         self.win.bind("<Escape>", lambda e: self.close())
         # 正宗 Windows 窗口: 系统标题栏 + 原生 8 向缩放(拖动/贴边/动画由系统提供)
         self.win.resizable(True, True)
@@ -1164,23 +1185,39 @@ class BaseDialog:
         except tk.TclError:
             pass
         self.win.bind("<Configure>", self._on_configure)
+        self._content_frozen = False
+        # 点击窗口任意位置 = 把它标记为"最近激活", 多个窗口重叠时按这个顺序决定谁在上面
+        self.win.bind("<Button-1>", self._mark_active, add="+")
+        self.win.bind("<FocusIn>", self._mark_active, add="+")
 
         self.shell = tk.Frame(self.win, bg=self.pal["panel"])
         self.shell.pack(fill="both", expand=True, padx=1, pady=1)
         self.body = tk.Frame(self.shell, bg=self.pal["panel"])
         self.body.pack(fill="both", expand=True)
 
-        self.win.deiconify()
-        self.win.update_idletasks()
-        apply_dark_titlebar(self.win, self.pal.get("name") == "dark")
-        self.apply_window_opacity()
-        if self._dialog_topmost:
-            force_topmost(self.win)
-        self.win.lift()
-        self.win.focus_force()
-        focus_window(self.win)      # OS 层焦点, 输入框/快捷键才可用
+        if not self.build_before_show:
+            self._reveal_window()
         if self.key:
             app._dialogs[self.key] = self
+            app._dialog_touch(self)
+
+    def _mark_active(self, _event=None):
+        self.app._dialog_touch(self)
+
+    def _reveal_window(self):
+        """把已完成布局的窗口显示出来，并恢复标题栏/透明度/焦点。"""
+        try:
+            self.win.deiconify()
+            self.win.update_idletasks()
+            apply_dark_titlebar(self.win, self.pal.get("name") == "dark")
+            self.apply_window_opacity()
+            if self._dialog_topmost:
+                force_topmost(self.win)
+            self.win.lift()
+            self.win.focus_force()
+            focus_window(self.win)      # OS 层焦点, 输入框/快捷键才可用
+        except tk.TclError:
+            pass
 
     def apply_window_opacity(self):
         try:
@@ -1215,9 +1252,61 @@ class BaseDialog:
         self._on_resize_cb = on_resize
         self._on_resize_release_cb = on_release
 
+    # ---- 统一窗口几何记忆 ----
+    def _restore_window_geometry(self):
+        data = self.app.cfg.get("window_geometry")
+        g = data.get(self._geom_key) if isinstance(data, dict) else None
+        if not isinstance(g, dict):
+            return
+        try:
+            w, h = int(g.get("w") or 0), int(g.get("h") or 0)
+            x, y = int(g.get("x") or 0), int(g.get("y") or 0)
+        except (TypeError, ValueError):
+            return
+        if w <= 0 or h <= 0:
+            return
+        w = max(w, self._geom_min[0])
+        h = max(h, self._geom_min[1])
+        try:
+            x, y = self.app.screen.clamp(x, y, w, h, 8)
+            self.win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        except tk.TclError:
+            pass
+
+    def _save_window_geometry(self):
+        if not self.remember_geometry:
+            return
+        try:
+            w, h = int(self.win.winfo_width()), int(self.win.winfo_height())
+            if w < self._geom_min[0] or h < self._geom_min[1]:
+                return
+            data = self.app.cfg.setdefault("window_geometry", {})
+            geo = {
+                "w": w,
+                "h": h,
+                "x": int(self.win.winfo_x()),
+                "y": int(self.win.winfo_y()),
+            }
+            if data.get(self._geom_key) == geo:
+                return                      # 位置尺寸没变: 不写盘
+            data[self._geom_key] = geo
+            self.app.save_config()
+        except Exception:
+            pass
+
     def _on_configure(self, event):
         if event.widget is not self.win:
             return
+        sig = (event.x, event.y, event.width, event.height)
+        if sig == getattr(self, "_last_cfg_sig", None):
+            return                          # 同一位置尺寸的重复 Configure: 忽略
+        self._last_cfg_sig = sig
+        first = self._last_size is None
+        if (not first and (event.width, event.height) != self._last_size
+                and not self._content_frozen):
+            # 拖动缩放中: 先把内容区冻结在旧尺寸(只变窗口边框, 不重排几百个控件),
+            # 停手后由 _fire_resize 一次性重排。首个 Configure(刚显示)不冻结, 避免闪一下。
+            self._freeze_content()
         if self._resize_job is not None:
             try:
                 self.win.after_cancel(self._resize_job)
@@ -1228,8 +1317,30 @@ class BaseDialog:
         except tk.TclError:
             self._resize_job = None
 
+    def _freeze_content(self):
+        """拖动缩放期间把内容区钉在旧尺寸, 避免每个 Configure 都全量重排控件。"""
+        self._content_frozen = True
+        try:
+            w, h = self.shell.winfo_width(), self.shell.winfo_height()
+            self.shell.pack_propagate(False)
+            self.shell.configure(width=w, height=h)
+            self.shell.pack_configure(fill="none", expand=False)
+        except tk.TclError:
+            self._content_frozen = False
+
+    def _unfreeze_content(self):
+        self._content_frozen = False
+        try:
+            self.shell.pack_configure(fill="both", expand=True)
+            self.shell.pack_propagate(True)
+            self.win.update_idletasks()
+        except tk.TclError:
+            pass
+
     def _fire_resize(self):
         self._resize_job = None
+        if self._content_frozen:
+            self._unfreeze_content()       # 停手了: 一次性把内容区重排到新尺寸
         try:
             w, h = self.win.winfo_width(), self.win.winfo_height()
         except tk.TclError:
@@ -1240,6 +1351,7 @@ class BaseDialog:
                 self._on_resize_cb(w, h)
         if self._on_resize_release_cb:
             self._on_resize_release_cb()
+        self._save_window_geometry()
 
     def raise_(self):
         try:
@@ -1253,8 +1365,10 @@ class BaseDialog:
             pass
 
     def close(self):
+        self._save_window_geometry()
         if self.key:
             self.app._dialogs.pop(self.key, None)
+        self.app._dialog_forget(self)
         try:
             self.win.destroy()
         except tk.TclError:
@@ -1299,20 +1413,114 @@ class BaseDialog:
         holder.pack_propagate(False)
         tk.Label(holder, text=label, bg=pal["panel_alt"], fg=pal["text_dim"],
                  font=self.fonts.label(), anchor="w").pack(side="left", pady=6)
+        # 行宽自适应: 窗口变窄时先缩滑杆/输入框, 再放不下才隐藏末尾的灰色提示文字
+        r._fit_items = None
+        r._fit_w = None
+        r.bind("<Configure>", lambda e: self._fit_row(r, e.width), add="+")
         return r
+
+    def _fit_row(self, r, width):
+        if width <= 1 or width == r._fit_w:
+            return
+        r._fit_w = width
+        self.win.after_idle(lambda: self._apply_fit(r, width))
+
+    def _apply_fit(self, r, width):
+        try:
+            if not r.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if r._fit_items is None:
+            items = []
+            for c in r.pack_slaves():
+                info = c.pack_info()
+                kw = {k: info[k] for k in ("side", "padx", "pady", "ipady", "ipadx",
+                                           "fill", "expand", "anchor") if k in info}
+                items.append([c, kw])
+            # 记下输入框原始宽度(字符数), 缩放后按它恢复
+            for c, _kw in items:
+                if isinstance(c, tk.Entry) and not hasattr(c, "_fit_chars"):
+                    c._fit_chars = int(str(c.cget("width")))
+            r._fit_items = items
+        items = r._fit_items
+        if not items:
+            return
+        packed = r.pack_slaves()
+        changed = getattr(r, "_fit_changed", False)
+
+        def pads(kw):
+            px = kw.get("padx", 0)
+            if isinstance(px, (tuple, list)):
+                vals = [float(v) for v in px]
+            else:
+                vals = [float(v) for v in str(px).split()]
+            return sum(vals) if len(vals) == 2 else (vals[0] * 2 if vals else 0)
+
+        def need(excl=()):
+            return sum(c.winfo_reqwidth() + pads(kw) for c, kw in items if c not in excl)
+
+        # 之前没动过且现在也放得下: 什么都不做(拖动缩放时绝大多数行走这条快速路径)
+        if not changed and need() <= width:
+            return
+        r._fit_changed = False
+        # 先把之前隐藏的提示全部恢复, 再按当前宽度决定收缩多少
+        for c, kw in items:
+            if c not in packed:
+                c.pack(**kw)
+                r._fit_changed = True
+        holder = items[0][0]
+        slider = next((c for c, _k in items if isinstance(c, Slider)), None)
+        entry = next((c for c, _k in items if isinstance(c, tk.Entry)), None)
+        if slider is not None and slider.w != slider._default_w:
+            slider.set_width(slider._default_w)
+            r._fit_changed = True
+        if entry is not None and int(str(entry.cget("width"))) != entry._fit_chars:
+            entry.configure(width=entry._fit_chars)
+            r._fit_changed = True
+        if need() <= width:
+            return
+        r._fit_changed = True
+        # 1) 滑杆先缩(最多缩到 150px, 数值区始终保留)
+        if slider is not None:
+            slider.set_width(max(int(150 * self.S), width - need((slider,))))
+            if need() <= width:
+                return
+        # 2) 输入框缩字符数(最少 8 个字符)
+        if entry is not None:
+            chars = max(1, int(str(entry.cget("width"))))
+            char_w = max(1, entry.winfo_reqwidth() // chars)
+            entry.configure(width=max(8, int((width - need((entry,))) // char_w)))
+            if need() <= width:
+                return
+        # 3) 从最后一行末尾的灰色提示开始隐藏
+        for c, _kw in reversed(items):
+            if isinstance(c, tk.Label) and c is not holder:
+                c.pack_forget()
+                if need((c,)) <= width:
+                    return
+        # 4) 还不够: 滑杆继续缩到最短 60px
+        if slider is not None:
+            slider.set_width(width - need((slider,)))
 
 
 # ---------------- 设置 ----------------
 class SettingsWindow(BaseDialog):
     key = "settings"
+    build_before_show = True
     # 费率以“万分之”展示的字段；界面值 × 10000 后显示
     _FEE_WAN = {"stock_rate", "fund_rate", "stamp_rate"}
 
     def __init__(self, app):
-        super().__init__(app, "设置", 840, 750)
-        self._build_footer()
-        self.header("设置", "调整外观与行情，改动立即生效")
-        body = self._build_scroll_body()
+        # 不预建、不隐藏复用：点开时在主线程一次性建完控件，排好版再显示；关闭即销毁。
+        # (2.1.6/2.1.7 的“启动预建 + 隐藏 + Map 拦截”方案会导致启动卡顿、关不掉、自动弹出，已撤销。)
+        self._build_start = time.perf_counter()
+        self._slow_stages = []
+        self._stage("BaseDialog.__init__", super().__init__, app, "设置", 840, 750,
+                    (760, 520))
+        self._stage("_build_footer", self._build_footer)
+        self._stage("header", self.header, "设置", "调整外观与行情，改动立即生效")
+        body = self._stage("_build_scroll_body", self._build_scroll_body)
         body.columnconfigure(0, weight=1, uniform="col")
         body.columnconfigure(1, weight=1, uniform="col")
         left = tk.Frame(body, bg=self.pal["panel"])
@@ -1320,21 +1528,26 @@ class SettingsWindow(BaseDialog):
         right = tk.Frame(body, bg=self.pal["panel"])
         right.grid(row=0, column=1, sticky="new", padx=(7, 0))
 
-        self._build_appearance(left)
-        self._build_window(left)
-        self._build_stocks(left)
-        self._build_update(left)
-        self._build_support(left)
-        self._build_repo(left)
-        self._build_market(right)
-        self._build_alpha158(right)
-        self._build_fees(right)
-        self._build_ai(right)
-        self._build_shortcuts(right)
-        self._build_tips(left)           # 小提示放左列: 平衡两列高度, 视觉更舒服
-        self._bind_autosave()            # 输入框打字即自动保存(不用切焦点)
+        self._stage("_build_appearance", self._build_appearance, left)
+        self._stage("_build_window", self._build_window, left)
+        self._stage("_build_stocks", self._build_stocks, left)
+        self._stage("_build_update", self._build_update, left)
+        self._stage("_build_support", self._build_support, left)
+        self._stage("_build_repo", self._build_repo, left)
+        self._stage("_build_market", self._build_market, right)
+        self._stage("_build_alpha158", self._build_alpha158, right)
+        self._stage("_build_fees", self._build_fees, right)
+        self._stage("_build_ai", self._build_ai, right)
+        self._stage("_build_shortcuts", self._build_shortcuts, right)
+        self._stage("_build_tips", self._build_tips, left)   # 小提示放左列: 平衡两列高度
+        self._stage("_bind_autosave", self._bind_autosave)   # 输入框打字即自动保存(不用切焦点)
+        self._built_theme = self.app.cfg.get("theme")
+        self._bind_mousewheel()
         # 等子控件排布后再同步滚动区域
         self.win.after_idle(self._sync_scroll_region)
+        t_reveal = time.perf_counter()
+        self._reveal_window()
+        self._log_build_time(t_reveal)
 
     def _build_scroll_body(self):
         """设置内容可滚动: 小屏或高缩放下不会裁切底部区块。"""
@@ -1355,10 +1568,9 @@ class SettingsWindow(BaseDialog):
             (0, 0), window=inner, anchor="nw", width=int(800 * self.S))
         inner.bind("<Configure>", lambda e: self._sync_scroll_region())
         self._sb_canvas.bind("<Configure>", self._on_scroll_canvas_resize)
-        # 滚轮绑定在窗口级，不绑 Canvas 的 Enter/Leave：
-        # 鼠标移到具体控件上时 Canvas 会触发 Leave，原实现会因此解绑滚轮，
-        # 导致设置页下半部分“看得到、滚不动”。窗口关闭时统一解绑。
-        self.win.bind_all("<MouseWheel>", self._on_mousewheel)
+        # 滚轮绑定在“设置窗口”这一层(Toplevel 在每个子控件的 bindtags 里，
+        # 所以鼠标在任何子控件上滚动都会到这里)，不用 bind_all：
+        # bind_all/unbind_all 是全局的，关闭设置页时会把其他窗口的滚轮绑定一起清掉。
         return inner
 
     def _on_scroll_canvas_resize(self, event):
@@ -1375,11 +1587,12 @@ class SettingsWindow(BaseDialog):
             pass
 
     def _bind_mousewheel(self, _event=None):
-        self.win.bind_all("<MouseWheel>", self._on_mousewheel)
+        # 不用 add="+": 重复调用时覆盖同一条绑定，避免滚一格滚两格。
+        self.win.bind("<MouseWheel>", self._on_mousewheel)
 
     def _unbind_mousewheel(self, _event=None):
         try:
-            self.win.unbind_all("<MouseWheel>")
+            self.win.unbind("<MouseWheel>")
         except tk.TclError:
             pass
 
@@ -1391,8 +1604,78 @@ class SettingsWindow(BaseDialog):
             pass
 
     def close(self):
+        """关闭设置页：解绑滚轮后真正销毁窗口，不留隐藏窗口。"""
         self._unbind_mousewheel()
-        super().close()
+        BaseDialog.close(self)
+
+    def raise_(self):
+        t0 = time.perf_counter()
+        if not self._refresh_on_show():
+            return
+        t1 = time.perf_counter()
+        self._bind_mousewheel()
+        self._reveal_window()
+        t2 = time.perf_counter()
+        if t2 - t0 >= 0.30:
+            self.app._log("设置窗口 已开→置顶 刷新 %.2fs 显示 %.2fs" % (t1 - t0, t2 - t1))
+        try:
+            self.win.after_idle(self._sync_scroll_region)
+        except tk.TclError:
+            pass
+
+    def _refresh_on_show(self):
+        """窗口已打开时被再次调用：同步本地值后置顶。主题已变则重建。"""
+        try:
+            if getattr(self, "_built_theme", None) != self.app.cfg.get("theme"):
+                self.close()
+                self.app.open_settings()
+                return False
+            if hasattr(self, "_stocks_count_lab"):
+                self._stocks_count_lab.config(
+                    text="当前 %d 只自选" % len(self.app.cfg.get("stocks") or []))
+            if hasattr(self, "index_var"):
+                self.index_var.set(self.app.cfg.get("index") or "")
+                self._refresh_index_hint()
+            if hasattr(self, "show_name_sw"):
+                self.show_name_sw.set(bool(self.app.cfg.get("show_name", True)))
+            if hasattr(self, "dock_sw"):
+                self.dock_sw.set(bool(self.app.cfg.get("dock_taskbar")))
+            if hasattr(self, "autostart_sw"):
+                state = self.app.autostart_state()
+                if state is None:
+                    self.win.after(300, self._poll_autostart)
+                else:
+                    self.autostart_sw.set(bool(state))
+            if hasattr(self, "alpha_auto_sw"):
+                self.alpha_auto_sw.set(bool(self.app.cfg.get("alpha_auto_enabled", True)))
+                self.refresh_alpha_status()
+            for key, var in getattr(self, "fee_vars", {}).items():
+                var.set(self._fmt_fee(key))
+            self.refresh_update_status()
+        except Exception:
+            pass
+        return True
+
+    def _stage(self, name, fn, *args, **kwargs):
+        """执行一个构建阶段并计时；慢阶段(≥0.1s)记下来，随构建日志一起输出。"""
+        t = time.perf_counter()
+        r = fn(*args, **kwargs)
+        dt = time.perf_counter() - t
+        if dt >= 0.10:
+            self._slow_stages.append((name, dt))
+        return r
+
+    def _log_build_time(self, t_reveal=None):
+        """记录“点设置→窗口可见”的分段耗时，便于定位慢机器上的卡顿。"""
+        try:
+            build = (t_reveal or time.perf_counter()) - self._build_start
+            total = time.perf_counter() - self._build_start
+            if total >= 0.0:   # 每次打开都记一行, 便于排查“点设置卡顿”
+                slow = " ".join("%s=%.2fs" % (n, dt) for n, dt in self._slow_stages)
+                self.app._log("设置窗口 构建 %.2fs 显示 %.2fs 合计 %.2fs%s"
+                              % (build, total - build, total, ("  慢阶段: " + slow) if slow else ""))
+        except Exception:
+            pass
 
     # ---- 外观 ----
     def _build_appearance(self, parent):
@@ -1444,12 +1727,31 @@ class SettingsWindow(BaseDialog):
         tk.Label(r, text="固定在任务栏，可左右拖动", bg=pal["panel_alt"],
                  fg=pal["faint"], font=self.fonts.tiny()).pack(side="left", padx=(10, 0))
         r = self.row(sec, "开机启动")
-        self.autostart_sw = Switch(r, bool(self.app.is_autostart()), self._set_autostart,
+        # 不在界面线程里等 schtasks(部分机器要 5 秒+)：先用缓存，没探测完就稍后再刷新
+        state = self.app.autostart_state()
+        self.autostart_sw = Switch(r, bool(state), self._set_autostart,
                                    pal, self.S)
         self.autostart_sw.pack(side="left", pady=2)
-        self.autostart_hint = tk.Label(r, text="登录 Windows 后自动运行", bg=pal["panel_alt"],
-                                       fg=pal["faint"], font=self.fonts.tiny())
+        self.autostart_hint = tk.Label(
+            r, text=("正在检测开机启动…" if state is None else "登录 Windows 后自动运行"),
+            bg=pal["panel_alt"], fg=pal["faint"], font=self.fonts.tiny())
         self.autostart_hint.pack(side="left", padx=(10, 0))
+        if state is None:
+            self.win.after(300, self._poll_autostart)
+
+    def _poll_autostart(self, tries=0):
+        state = self.app.autostart_state()
+        if state is None:
+            if tries < 50:                       # 最多等 ~15 秒
+                self.win.after(300, lambda: self._poll_autostart(tries + 1))
+            return
+        try:
+            if self.autostart_sw.winfo_exists():
+                self.autostart_sw.set(bool(state))
+            if self.autostart_hint.winfo_exists():
+                self.autostart_hint.config(text="登录 Windows 后自动运行")
+        except tk.TclError:
+            pass
 
     def _build_stocks(self, parent):
         pal = self.pal
@@ -1457,8 +1759,10 @@ class SettingsWindow(BaseDialog):
         r = tk.Frame(sec, bg=pal["panel_alt"])
         r.pack(fill="x", pady=2)
         n = len(self.app.cfg.get("stocks", []))
-        tk.Label(r, text=f"当前 {n} 只自选", bg=pal["panel_alt"], fg=pal["text_dim"],
-                 font=self.fonts.label()).pack(side="left")
+        self._stocks_count_lab = tk.Label(
+            r, text=f"当前 {n} 只自选", bg=pal["panel_alt"], fg=pal["text_dim"],
+            font=self.fonts.label())
+        self._stocks_count_lab.pack(side="left")
         CanvasButton(r, "持仓设置…", self.app.open_holdings, pal, self.fonts,
                      kind="ghost", width=92, height=32, scale=self.S,
                      bg=pal["panel_alt"]).pack(side="right", padx=(8, 0))
@@ -1949,7 +2253,7 @@ class SettingsWindow(BaseDialog):
         self.win.after(30, self._reopen)
 
     def _reopen(self):
-        # 走 close() 以解绑全局滚轮并摘掉对话框引用
+        # 主题切换必须按新配色重建控件
         self.close()
         self.app.open_settings()
 
@@ -1986,20 +2290,55 @@ class SettingsWindow(BaseDialog):
         self._apply()
 
     def _set_autostart(self, value):
-        ok = self.app.set_autostart(bool(value))
-        actual = self.app.is_autostart()
+        """切换开机自启。注册/删除要跑 schtasks、PowerShell 子进程, 在部分机器上每次
+        要等数秒, 所以放到后台线程执行; 期间开关禁用并显示"处理中", 主线程不等待。"""
+        if getattr(self, "_autostart_busy", False):
+            return
+        self._autostart_busy = True
+        sw = getattr(self, "autostart_sw", None)
+        hint = getattr(self, "autostart_hint", None)
+        try:
+            if sw is not None and sw.winfo_exists():
+                sw.set_enabled(False)
+            if hint is not None and hint.winfo_exists():
+                hint.config(text="处理中…", fg=self.pal["text_dim"])
+        except tk.TclError:
+            pass
+
+        def worker():
+            try:
+                ok = self.app.set_autostart(bool(value))
+                actual = self.app.is_autostart()
+            except Exception:
+                ok, actual = False, bool(value)
+            try:
+                self.win.after(0, lambda: self._autostart_done(bool(value), ok, actual))
+            except tk.TclError:
+                self._autostart_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _autostart_done(self, value, ok, actual):
+        self._autostart_busy = False
         if hasattr(self, "autostart_sw"):
-            self.autostart_sw.set(actual)
+            try:
+                self.autostart_sw.set(actual)
+                self.autostart_sw.set_enabled(True)
+            except tk.TclError:
+                return
         if hasattr(self, "autostart_hint"):
-            if ok and actual:
-                self.autostart_hint.config(text="已开启", fg=self.pal["text_dim"])
-            elif not value and not actual:
-                self.autostart_hint.config(text="已关闭", fg=self.pal["faint"])
-            elif value and not actual:
-                self.autostart_hint.config(text="写入失败：被安全软件拦截启动项", fg=self.pal["warn"])
-                self._autostart_help()
-            else:
-                self.autostart_hint.config(text="取消失败：请检查启动项权限", fg=self.pal["warn"])
+            try:
+                if ok and actual:
+                    self.autostart_hint.config(text="已开启", fg=self.pal["text_dim"])
+                elif not value and not actual:
+                    self.autostart_hint.config(text="已关闭", fg=self.pal["faint"])
+                elif value and not actual:
+                    self.autostart_hint.config(text="写入失败：被安全软件拦截启动项", fg=self.pal["warn"])
+                    self._autostart_help()
+                else:
+                    self.autostart_hint.config(text="取消失败：请检查启动项权限", fg=self.pal["warn"])
+            except tk.TclError:
+                pass
 
     def _autostart_help(self):
         """三种注册方式都失败时给出可操作的解决办法。"""
@@ -2052,6 +2391,10 @@ class SettingsWindow(BaseDialog):
     def _refresh_index_hint(self):
         q = self.app.quotes.get(self.app.cfg["index"])
         self.index_hint.config(text=(q.name if q else "等待行情…"))
+        # 提示文字变长后可能又放不下, 重新按当前行宽排一次
+        row = self.index_hint.master
+        if getattr(row, "_fit_w", None):
+            self._fit_row(row, row._fit_w - 1)
 
     def _reset(self):
         if not messagebox.askokcancel("恢复默认", "将重置外观与行情设置（自选股与持仓保留），继续？",
@@ -2143,22 +2486,16 @@ class HelpWindow(BaseDialog):
     key = "help"
 
     def __init__(self, app):
-        super().__init__(app, "使用帮助", 880, 800, min_size=(660, 540))
+        super().__init__(app, "使用帮助", 880, 800, min_size=(720, 560))
         self._wrap_items = []
         self._build_footer()
         self.header("使用帮助", "StockPick · 基于 AI 大模型的选股悬浮窗，从快速上手到进阶功能")
         body = self._build_scroll_body()
         self._build_quick_start(body)
-        self._build_bar(body)
+        self._build_todo(body)
         self._build_menu(body)
-        self._build_settings(body)
-        self._build_watchlist(body)
-        self._build_holdings(body)
-        self._build_cards(body)
-        self._build_tools(body)
-        self._build_data(body)
-        self._build_detail(body)
         self._build_shortcuts(body)
+        self._build_terms(body)
         self._build_faq(body)
         self.win.bind("<MouseWheel>", self._on_mousewheel)
         self.win.after_idle(self._sync_scroll_region)
@@ -2201,8 +2538,24 @@ class HelpWindow(BaseDialog):
             self._canvas.itemconfigure(self._item, width=event.width)
         except (tk.TclError, AttributeError):
             pass
-        self._refresh_wrap(event.width)
         self._sync_scroll_region()
+        self._schedule_wrap(event.width)
+
+    def _schedule_wrap(self, width):
+        """文字逐字排版很贵(每个字一次 font.measure), 只在停手 120ms 后做一次, 且宽度没变就跳过。"""
+        if width == getattr(self, "_wrap_width", None):
+            return
+        self._wrap_width = width
+        job = getattr(self, "_wrap_job", None)
+        if job:
+            try:
+                self.win.after_cancel(job)
+            except tk.TclError:
+                pass
+        try:
+            self._wrap_job = self.win.after(120, lambda: self._refresh_wrap(width))
+        except tk.TclError:
+            self._wrap_job = None
 
     def _sync_scroll_region(self):
         try:
@@ -2211,16 +2564,24 @@ class HelpWindow(BaseDialog):
             pass
 
     def _refresh_wrap(self, width=None):
+        self._wrap_job = None
         if width is None:
             try:
                 width = self._canvas.winfo_width()
             except tk.TclError:
                 return
+        self._wrap_width = width
+        cache = getattr(self, "_wrap_cache", None)
+        if cache is None:
+            cache = self._wrap_cache = {}
         for lab, text, font, indent in self._wrap_items:
+            max_px = max(180, width - 72 * self.S - indent)
+            key = (id(lab), max_px)
             try:
-                lab.configure(text=self._wrap_px(text, font,
-                                                max(180, width - 72 * self.S - indent)),
-                              wraplength=0)
+                if cache.get(id(lab)) == key:
+                    continue
+                cache[id(lab)] = key
+                lab.configure(text=self._wrap_px(text, font, max_px), wraplength=0)
             except tk.TclError:
                 pass
 
@@ -2343,361 +2704,109 @@ class HelpWindow(BaseDialog):
         except Exception:
             self._dir_hint.config(text="打开失败，请手动定位程序目录", fg=self.pal["warn"])
 
-    # ---- 01 快速开始 ----
+    # ---- 01 三步上手 ----
     def _build_quick_start(self, parent):
-        sec = self._card(parent, "01", "快速开始")
-        self._p(sec, "股票智能选股悬浮窗（StockPick）是基于 AI 大模型的桌面选股悬浮窗："
-                     "把实时行情、板块成分、标签内选股和 AI 研判压缩成一条不打扰的悬浮条。")
-        self._p(sec, f"双击 {self.app.name}V{self.app.version}.exe 即可运行，免安装。"
-                     "首次启动会在程序目录生成 config.json，自选、持仓和所有设置都存在这里。")
-        self._step(sec, 1, "启动后行情条默认位于屏幕右下角。按住左键可拖到任意位置；"
-                           "拖到任务栏会自动吸附。")
-        self._step(sec, 2, "行情条分三段：左边是当前自选股，中间是持仓当日盈亏，"
-                           "右边是自选指数。没有持仓时中间段自动隐藏。")
-        self._step(sec, 3, "鼠标悬停分区看详情；单击左边个股段切换下一只；"
-                           "在详情卡的分时图上左键单击可打开详细大窗口；右键打开功能菜单。")
-        self._p(sec, "建议第一次使用按这个顺序设置：外观与字号 → 管理自选股 → 持仓设置 → "
-                     "需要时再配置 AI 研判。", color=self.pal["muted"], pady=(6, 0))
+        sec = self._card(parent, "01", "三步上手")
+        self._step(sec, 1, f"解压后双击 {self.app.name}V{self.app.version}.exe。不用安装，所有设置都存在程序目录的 config.json 里。")
+        self._step(sec, 2, "屏幕右下角会出现一条行情条。按住它左键可以拖到任何位置；拖到任务栏上会自动吸在里面。")
+        self._step(sec, 3, "在行情条上点右键，所有功能都在这个菜单里。第一次用建议先做两件事："
+                           "「管理自选股」加入你关注的股票，需要记账的再填「持仓设置」。")
+        self._p(sec, "行情条从左到右三段：你关注的股票、你的持仓盈亏（没填持仓就不显示）、大盘指数。"
+                     "鼠标停在任意一段上，会弹出这一段的详细内容。", color=self.pal["muted"], pady=(6, 0))
 
-    # ---- 02 行情条 ----
-    def _build_bar(self, parent):
-        sec = self._card(parent, "02", "行情条怎么用")
-        self._sub(sec, "悬停查看详情")
-        self._bullet(sec, "个股段：分时图、现价/涨跌、买一卖一；简洁模式下不显示分时图。")
-        self._bullet(sec, "持仓段：持仓总览，列出每只持仓的成本、浮动盈亏、今日盈亏和汇总。")
-        self._bullet(sec, "指数段：指数分时与涨跌；指数代码可在设置里改。")
-        self._sub(sec, "点击与拖动")
-        self._bullet(sec, "单击个股段：切换到下一只自选股；单击持仓段：在“金额 / 涨幅”之间切换。")
-        self._bullet(sec, "按住左键拖动：移动行情条；拖到任务栏会自动吸附并记住位置。")
-        self._bullet(sec, "指数段不响应单击，避免误触。")
-        self._sub(sec, "常用键盘操作")
-        self._bullet(sec, "← / → / ↑ / ↓：切换自选股。")
-        self._bullet(sec, "1 / 2 / 3：切换个股 / 持仓总览 / 竞价评分卡；鼠标需停在行情条上。")
-        self._bullet(sec, "Esc：关闭当前详情卡；T：打开竞价卡并立即 AI 研判。")
+    # ---- 02 我想做…… ----
+    def _build_todo(self, parent):
+        sec = self._card(parent, "02", "我想做这些事")
+        for want, how in (
+                ("换一只股票看", "单击行情条左段，每点一次换下一只；或者按键盘 ← →。"),
+                ("看看这只股票的详情", "鼠标停在行情条左段，弹出的卡片里有分时图；在分时图上点一下，打开大窗口（K 线、五档、买卖点）。"),
+                ("添加 / 删除我关注的股票", "右键 →「管理自选股」。输入名字或代码搜索，点「添加」；右边列表可以上下排序，最后点「保存并应用」。"),
+                ("记录我的买入卖出", "右键 →「持仓设置」。先在列表里点一只股票，填价格和数量（单位是手，1 手 = 100 股），点「买入」或「卖出」。只是本地记账，不会真的下单。"),
+                ("让 AI 帮我分析一下", "先在「设置」最下面填 AI 的接口和 Key。然后鼠标停在行情条上按 T，或在竞价卡上点「AI 研判」。"),
+                ("看看今天哪些股票值得留意", "右键 →「收盘选股」或「当日异动扫描」。选出的结果双击一行就能加进自选。"),
+                ("看看 AI 量化模型今天选了哪几只", "右键 →「Alpha158 选股」。每天收盘后自动更新，也可以在「设置」里手动更新。"),
+                ("试试自动买卖策略", "右键 →「多算法模拟盘」。里面有三套互不干扰的模拟账本，用虚拟资金按规则自动买卖，可以看胜率和收益。"),
+                ("调刷新速度 / 换指数 / 改颜色", "右键 →「设置」。行情、外观、窗口、手续费都在这里，改完立刻生效，不用重启。"),
+                ("让它开机自动运行", "右键 →「设置」→ 打开「开机启动」。如果没成功，一般是安全软件拦了，按弹出的提示处理。"),
+        ):
+            self._kv(sec, want, how)
 
-    # ---- 03 菜单 ----
+    # ---- 03 右键菜单 ----
     def _build_menu(self, parent):
-        sec = self._card(parent, "03", "右键菜单逐项说明")
-        self._p(sec, "在行情条上点右键打开。带勾选的项（窗口置顶、嵌入任务栏等）点击后就地翻转，"
-                     "菜单不会立刻关闭，方便连续调整。")
+        sec = self._card(parent, "03", "右键菜单：每一项是干什么的")
+        self._p(sec, "在行情条上点右键打开。带勾的项点一下就切换开关，菜单不会关，可以连续调。")
         for key, value in (
-                ("设置…", "外观、窗口、行情、手续费、AI、更新，改动立即生效。"),
-                ("管理自选股…", "搜索、添加、移除、上下排序；保存后立即生效。"),
-                ("自选强弱排序…", "按 60 日相对强度与竞价评分给自选排序。"),
-                ("收盘选股…", "勾选策略，扫描全市场，结果双击可加入自选。"),
-                ("当日异动扫描…", "筛选涨幅 ≥4% 且成交额 ≥2 亿的股票，双击加自选。"),
-                ("持仓设置…", "模拟盘买卖记录，自动计算持仓、浮动与今日盈亏。"),
-                ("切换股票", "子菜单直接选择当前显示的股票。"),
-                ("窗口置顶", "勾选后始终显示在其他窗口之上。"),
-                ("嵌入任务栏（左）", "勾选后固定在任务栏，可左右拖动；开启时自动找空位。"),
-                ("回到右下角", "位置跑偏或换显示器后，一键回到右下角。"),
-                ("使用帮助", "打开本教程；也可直接按 F1。"),
-                ("退出", "保存配置并退出程序。"),
+                ("设置…", "所有选项：外观、窗口、行情、手续费、AI、更新。"),
+                ("管理自选股…", "增删和排序你关注的股票。"),
+                ("自选强弱排序…", "把自选股按最近谁涨得更强排个序。"),
+                ("收盘选股…", "用几种经典策略扫一遍全市场，找出符合形态的股票。"),
+                ("当日异动扫描…", "找出今天涨得多、成交额大的股票。"),
+                ("持仓设置…", "手动记录买卖，算持仓和盈亏。"),
+                ("Alpha158 选股…", "AI 量化模型每天选出的 5 只低波动股票。"),
+                ("多算法模拟盘…", "三套自动买卖策略的虚拟账户。"),
+                ("切换股票", "直接跳到某一只自选股。"),
+                ("窗口置顶", "行情条永远压在其他窗口上面。"),
+                ("嵌入任务栏", "把行情条固定在任务栏的空位里。"),
+                ("回到右下角", "行情条找不到了，点这个把它放回右下角。"),
+                ("使用帮助", "就是你现在看的这个页面，也可以直接按 F1。"),
+                ("退出", "保存设置并关闭程序。"),
         ):
             self._kv(sec, key, value)
-        self._p(sec, "刷新间隔在「设置 → 行情」里调整；复制行情按 Ctrl+C；"
-                     "重新加载配置按 F5。", color=self.pal["muted"], pady=(6, 0))
 
-    # ---- 04 设置 ----
-    def _build_settings(self, parent):
-        sec = self._card(parent, "04", "设置页：每个选项做什么")
-        self._sub(sec, "外观")
-        self._bullet(sec, "显示样式：胶囊 = 名称 + 涨跌幅 + 持仓 + 指数；紧凑 = 更短，只保留涨跌幅与盈亏。")
-        self._bullet(sec, "界面配色：深色 / 浅色；字号 10 / 12 / 14 / 16。")
-        self._bullet(sec, "显示名称：关闭后自选段只显示涨跌幅，适合极简桌面。")
-        self._bullet(sec, "文字 / 背景 / 卡片不透明度：背景调到 0% 就是纯文字模式。")
-        self._bullet(sec, "窗口不透明度：40%–100%，统一作用于设置、帮助、详细、标签成分等所有弹窗；"
-                          "行情条本身仍用上面的文字/背景透明度，悬停卡用卡片透明度。")
-        self._sub(sec, "窗口")
-        self._bullet(sec, "窗口置顶：始终显示在最前。")
-        self._bullet(sec, "嵌入任务栏：固定在任务栏；开启时自动避开已有图标，之后跟随宽度不搬家。")
-        self._bullet(sec, "开机启动：登录 Windows 后自动运行；被安全软件拦截时会弹出处理办法。")
-        self._sub(sec, "行情")
-        self._bullet(sec, "刷新间隔：0.5–10 秒；网络一般时建议 2–3 秒。")
-        self._bullet(sec, "请求时段：交易时段 9–16 点（收盘和周末不请求，省资源）/ 全天请求。")
-        self._bullet(sec, "右侧指数：填指数代码，如 sh000001（上证）或 sz399001（深证成指）。")
-        self._bullet(sec, "涨跌配色：红涨绿跌 / 绿涨红跌。")
-        self._bullet(sec, "持仓显示：金额 / 涨幅；也可以单击行情条中间段快速切换。")
-        self._bullet(sec, "详情卡：简洁（不含分时图）/ 详细（分时、买卖一、OHLC、量额）。")
-        self._sub(sec, "Alpha158 数据")
-        self._bullet(sec, "自动更新：每个交易日 16:00 自动同步日线并重跑 picks；程序需保持运行。")
-        self._bullet(sec, "立即执行：手动点击“更新数据并选股”，先 sync，确认数据库有当天数据才 select。")
-        self._bullet(sec, "任务日志：程序目录 alpha158_job.log；失败会保留旧 picks，不静默覆盖。")
-        self._sub(sec, "交易手续费")
-        self._bullet(sec, "股票佣金、ETF 佣金、卖出印花税；持仓窗口按这里的费率自动估算费用。")
-        self._sub(sec, "AI 研判")
-        self._bullet(sec, "竞价卡自动研判：开启后 9:25 对当前股票自动跑一次，每天一次。")
-        self._bullet(sec, "服务商：DeepSeek / MIMO / 自定义（OpenAI 兼容接口）。")
-        self._bullet(sec, "接口地址、模型名、API Key；Key 可留空，程序会读环境变量 STOCKPICK_LLM_KEY（兼容旧 STOCKBAR_LLM_KEY）。")
-        self._sub(sec, "更新与支持")
-        self._bullet(sec, "更新：显示当前版本，可立即检查；发现新版本时出现“更新”按钮。")
-        self._bullet(sec, "支持开发者：扫码窗；源码仓库：一键复制地址。")
-
-    # ---- 05 自选 ----
-    def _build_watchlist(self, parent):
-        sec = self._card(parent, "05", "管理自选股")
-        self._step(sec, 1, "右键菜单「管理自选股…」，或按 Ctrl+M 打开。")
-        self._step(sec, 2, "在搜索框输入名称、代码或拼音首字母，如 茅台、510300、gzmt；"
-                           "稍等片刻出现结果。")
-        self._step(sec, 3, "选中结果后点「添加 →」加入右侧列表；选中已有项可「← 移除」。")
-        self._step(sec, 4, "用「↑ 上移 / ↓ 下移」调整顺序；列表顺序就是行情条切换顺序。")
-        self._step(sec, 5, "点「保存并应用」立即生效，无需重启。")
-        self._p(sec, "建议自选控制在 5–15 只：太多会拉长切换路径，也会增加每次刷新请求量。",
-                color=self.pal["muted"], pady=(6, 0))
-
-    # ---- 06 持仓 ----
-    def _build_holdings(self, parent):
-        sec = self._card(parent, "06", "持仓设置（手工模拟盘）")
-        self._p(sec, "这里只是本地模拟记账，不连接券商、不会下单。交易对象来自自选股列表与已有持仓；"
-                     "新股票请先加入自选。")
-        self._step(sec, 1, "右键菜单「持仓设置…」，或按 Ctrl+H 打开。")
-        self._step(sec, 2, "在上方持仓明细中选中一只股票；选中后价格会自动填入当前价。")
-        self._step(sec, 3, "填写成交价与数量（单位：手，1 手 = 100 股），备注可留空。")
-        self._step(sec, 4, "点「买入 / 卖出」记录成交；在输入框按回车等于买入。卖出可用「全部卖出」。")
-        self._step(sec, 5, "费用按设置里的佣金、起收、印花税自动计算，不需要手工填。")
-        self._p(sec, "盈亏口径：老仓按昨收、今日买入按买价计算今日盈亏；卖出按 FIFO 先消耗最早份额。"
-                     "清仓后仍保留已实现盈亏，今日清仓的股票也会显示在列表里。",
-                color=self.pal["muted"])
-        self._bullet(sec, "「删除所选记录」可撤销误录的成交，持仓与盈亏会立即重算。")
-        self._bullet(sec, "两个列表之间的横条可上下拖动，窗口大小与布局会自动记住。")
-        self._bullet(sec, "空表会显示「暂无持仓」或「暂无成交记录」，不是加载失败。")
-        self._sub(sec, "2.1.2 多算法模拟盘（Alpha158 / 算法 A / DUAL-1）")
-        self._bullet(sec, "右键菜单「多算法模拟盘…」或 Ctrl+Shift+M 打开；旧「策略模拟盘 / 双动量模拟盘」"
-                          "窗口已下线，Ctrl+Shift+P / Ctrl+Shift+D 改为打开本窗口并选中算法 A / DUAL-1。")
-        self._bullet(sec, "三套独立账本、现金、持仓、成交、股票池互不影响；同一代码可被不同算法分别持有，"
-                          "不合并、不净额、不共享现金。")
-        self._bullet(sec, "各算法独立股票池：Alpha158 自动跟随当日 picks；算法 A 首次从自选+旧持仓迁移，"
-                          "之后在「股票池」按钮里手工维护；DUAL-1 固定 9 只 ETF 只读。")
-        self._bullet(sec, "算法 A 买入复用「狙击点位」：每日按日 K 生成理想买入/二次买入区并锁定，"
-                          "盘中进入区间才买；跌破止损当日计划作废。")
-        self._bullet(sec, "涨停买不进、跌停卖不出、停牌、资金不足 1 手、T+1 不可卖、持仓已满、"
-                          "不在股票池等都会写入拒单，用来评估算法为什么没成交。")
-        self._bullet(sec, "自动卖出：跌破止损清仓；到止盈 1 卖一半（仅 1 手则清仓）；到止盈 2 清仓；"
-                          "止盈 1 后止损上移到成本价。")
-        self._bullet(sec, "DUAL-1 每月首个交易日按上一交易日收盘算 12 个月动量；6 只风险 ETF 取前 2 名、"
-                          "各 47.5%；风险资产无正动量时买黄金/国债中动量最强的一只，95%；15% 移动止损。")
-        self._bullet(sec, "窗口顶部显示总资产/可用/持仓市值/浮动盈亏/累计收益/收益率；"
-                          "底部统计已平仓胜率、盈亏比、最大回撤、平均持仓天数与 MFE/MAE。")
-        self._bullet(sec, "「启动/暂停」只影响当前选中会话；「重置账本」会二次确认并清空该会话；"
-                          "「保存配置」保存单笔金额/比例、最大持仓、止损、持有日。")
-
-    # ---- 07 卡片与 AI ----
-    def _build_cards(self, parent):
-        sec = self._card(parent, "07", "详情卡、竞价评分与 AI")
-        self._sub(sec, "三种卡片")
-        self._bullet(sec, "个股卡：悬停个股段，或用 1；显示分时、买卖一、现价与涨跌。")
-        self._bullet(sec, "持仓总览：悬停持仓段，或用 2；每只持仓 + 底部汇总。")
-        self._bullet(sec, "竞价评分：按 3；9:15–9:25 显示实时竞价，其他时段显示当日或最近一次评分。")
-        self._p(sec, "按 1 / 2 / 3 时鼠标必须停在行情条上；移开卡片会自动关闭。"
-                     "按 Esc 可立即关闭。", color=self.pal["muted"])
-        self._sub(sec, "竞价评分")
-        self._bullet(sec, "5 项可解释评分：高开幅度、撮合趋势、买卖力量、量价配合、价格稳定。")
-        self._bullet(sec, "顶部徽章给出偏多 / 中性 / 偏空；红色偏多、绿色偏空，跟随涨跌配色设置。")
-        self._bullet(sec, "规则评分 = 五项得分直接相加，不依赖大模型；没有配置 AI 也能使用。"
-                          "训练权重只作模型参考，不覆盖规则总分。")
-        self._sub(sec, "AI 研判")
-        self._bullet(sec, "在设置里填服务商、接口、模型、API Key；开启“自动研判”后 9:25 对竞价卡自动跑一次。")
-        self._bullet(sec, "也可在竞价卡上点「AI 研判」，或悬停时按 T 立即研判当前股票；"
-                          "详细窗口/标签成分窗口只在点“重新研判/立即研判”时请求。")
-        self._bullet(sec, "输出包含综合研判、核心理由、风险、操作倾向；需要联网，通常几秒到几十秒。")
-        self._p(sec, "AI 与评分都只作为辅助信息，不构成投资建议。", color=self.pal["warn"])
-
-    # ---- 08 选股工具 ----
-    def _build_tools(self, parent):
-        sec = self._card(parent, "08", "收盘选股、强弱排序、异动扫描")
-        self._sub(sec, "收盘选股")
-        self._bullet(sec, "7 个策略可勾选：海龟突破、RPS 突破、放量突破、高窄旗形、涨停洗盘、跌停反包、强势回调。")
-        self._bullet(sec, "先全市场初筛，再对候选做深度分析；候选数量可设 5–500，越大越慢。")
-        self._bullet(sec, "命中策略越多越可靠；结果会列出每条策略的依据，双击一行可加入自选。")
-        self._bullet(sec, "勾选策略与候选数量会自动记住；运行期间请耐心等待，可随时关闭窗口。")
-        self._sub(sec, "自选强弱排序")
-        self._bullet(sec, "按 60 日跑赢沪深 300 的幅度（RPS 近似）与竞价评分排序。")
-        self._bullet(sec, "同时给出 20 日跑赢、形态/强度提示；数据缓存 30 分钟，点「刷新」可重算。")
-        self._sub(sec, "当日异动扫描")
-        self._bullet(sec, "全市场筛选涨幅 ≥4% 且成交额 ≥2 亿，按涨幅降序，最多显示 40 只。")
-        self._bullet(sec, "双击一行直接加入自选；已在自选中的会提示，不会重复添加。")
-        self._p(sec, "选股与扫描结果仅供筛选参考，不构成买卖建议；行情接口免费，可能存在延迟。",
-                color=self.pal["warn"])
-
-    # ---- 09 数据 ----
-    def _build_data(self, parent):
-        sec = self._card(parent, "09", "更新、配置与数据")
-        self._sub(sec, "更新")
-        self._bullet(sec, "启动时静默检查新版本，结果缓存 6 小时；发现新版本时右键菜单顶部会出现更新入口。")
-        self._bullet(sec, "点「更新」会自动下载、校验、解压并重启到新版；配置文件不变，失败自动回滚。")
-        self._bullet(sec, "也可以手动下载新包：退出程序，只替换 exe 与 _internal，保留自己的 config.json。")
-        self._sub(sec, "程序目录里的文件")
-        self._kv(sec, "config.json", "自选、持仓、外观、AI、手续费等全部设置；首次运行自动生成。")
-        self._kv(sec, "config.json.bak", "配置损坏时的自动备份；可用它恢复。")
-        self._kv(sec, "stock_bar.log", "运行日志；行情异常、窗口报错时先看这里。")
-        self._kv(sec, "auction_data\\", "每日竞价存档与 weights.json（模型参考权重，不覆盖规则总分）；用于复盘和自动训练。")
-        self._kv(sec, "update_cache.json", "更新检查缓存；删除后会重新检查。")
-        self._kv(sec, "stock_bar.lock", "单实例锁；程序运行期间存在，退出后自动删除。")
-        self._sub(sec, "手动改配置")
-        self._p(sec, "高级用户仍可直接编辑 config.json：先退出程序并备份，保存为 UTF-8，"
-                     "再启动；已运行时按 F5 可重新加载。JSON 写错会被忽略并回退默认值。",
-                color=self.pal["muted"])
-        self._p(sec, "整个文件夹可直接复制到另一台电脑，配置与持仓一起带走。", color=self.pal["muted"])
-
-    # ---- 10 详细窗口 ----
-    def _build_detail(self, parent):
-        sec = self._card(parent, "10", "股票详细大窗口")
-        self._p(sec, "左侧分时图左键单击，或按 Enter，即可打开大窗口。窗口为单例："
-                     "重复打开会复用同一个窗口并切换到新股票，不会叠出一堆窗口。")
-        self._sub(sec, "三个入口")
-        self._bullet(sec, "个股卡：悬停自选段后，左键单击卡片里的分时图；或按 Enter。")
-        self._bullet(sec, "指数卡：左键单击指数分时图；或鼠标停在指数段按 Enter。")
-        self._bullet(sec, "持仓卡：左键单击整张持仓总览卡，进入「持仓设置」；"
-                          "持仓卡不打开分时大窗口。")
-        self._sub(sec, "1.8.1 修复")
-        self._bullet(sec, "详细窗口的涨跌颜色会跟随「红涨绿跌 / 绿涨红跌」设置即时重绘；"
-                          "切换深浅主题时详细窗口也会自动重建，不再沿用旧配色。")
-        self._bullet(sec, "港股/美股行情时间格式已兼容，涨跌幅不再恒为 0%；"
-                          "A 股开盘前的昨日行情仍按 0% 处理。")
-        self._sub(sec, "2.0.1 修复")
-        self._bullet(sec, "搜索支持 A股/港股/美股/ETF；QQQ 等无前缀代码、搜索结果里的 .oq/.am/.n 后缀，"
-                          "会自动归一为 usQQQ 形式，加入自选后能正常拉到行情。")
-        self._bullet(sec, "美股 K 线自动匹配交易所后缀（QQQ=.OQ、SPY=.AM、BRK.B=.N），"
-                          "不再只显示一根 K 线；分时在美股休市时只显示最新价。")
-        self._sub(sec, "2.0.0 新增")
-        self._bullet(sec, "板块/概念标签可点击：打开独立的「标签成分」窗口，左侧列出该标签下全部 A 股，"
-                          "右侧沿用详细窗口的分时/K线、五档逐笔、板块标签、狙击点位与 AI 研判。")
-        self._bullet(sec, "标签成分窗口为单例：重复点标签会复用并切换标签；几何、置顶、左栏宽度独立记忆，"
-                          "不覆盖原详细窗口的布局。")
-        self._bullet(sec, "标签内选股：左栏每只成分右侧有 +，点一下直接加入自选；"
-                          "点顶部「AI 选股」先按涨幅/成交额/换手/量比初筛，再由大模型复核出 3–6 只观察候选。")
-        self._bullet(sec, "详细窗口与标签成分窗口的 AI 研判改为手动触发：滚动到 AI 不再自动请求，"
-                          "点右上角「重新研判」或下方「立即研判」才调用模型。")
-        self._sub(sec, "窗口结构（2.0.0）")
-        self._bullet(sec, "左栏：全高自选股列表，与右侧图表分开；顶部搜索框宽度跟随左栏，"
-                          "下面列表独立滚动。搜索支持代码/名称/拼音；点结果切股，"
-                          "点 + 加入自选，已在自选显示 ✓。")
-        self._bullet(sec, "分隔线：左栏和右侧之间的竖线可左右拖动调宽（约 180–360），"
-                          "双击恢复默认；宽度会自动记住。")
-        self._bullet(sec, "右栏顶部：名称、代码、市场、现价与涨跌；右侧八格为今开/最高/最低/昨收、"
-                          "成交量/额/换手/量比（指数为成交量/额/振幅/时间）。")
-        self._bullet(sec, "右栏下方整页纵向滚动，顺序为「图表 + 五档/逐笔」→「周期/指标」→"
-                          "「板块 / 概念」→「狙击点位」→「AI 研判」。"
-                          "五档/逐笔与 K 线严格等高；指数没有五档与逐笔，右栏自动隐藏，"
-                          "图表占满右栏，板块/点位也隐藏。")
-        self._bullet(sec, "周期：分时 / 5日 / 日K / 周K / 月K；指标：量 / MACD / KDJ。"
-                          "周期和指标不再固定底部，会随整页一起上下滚动。")
-        self._sub(sec, "滚轮规则（互不打扰）")
-        self._bullet(sec, "图表内滚轮：仍是缩放横轴；分时 30–240 分钟，K 线 15 根到全部。")
-        self._bullet(sec, "五档/逐笔内滚轮：仍是逐笔翻页；左栏内滚轮：滚动自选列表；"
-                          "搜索框内滚轮不劫持。")
-        self._bullet(sec, "右侧滚动条、周期/指标行、板块/点位等中立位置滚轮：整页上下滚动，"
-                          "用来翻到下方 AI。点周期行右侧「AI ↓」可直接滚到 AI；"
-                          "AI 标题旁「↑ 回到图表」回到顶部。")
-        self._sub(sec, "板块 / 概念（1.8.0）")
-        self._bullet(sec, "数据来自东方财富个股所属板块接口；按「行业 → 地域 → 概念」排序，"
-                          "普通模式下最多显示行业 2 个、地域 1 个、概念 6 个，其余用总数提示。")
-        self._bullet(sec, "标签带当日板块涨幅；红涨绿跌跟随主题。指数/风格/资金属性标签"
-                          "（沪深300、上证50、融资融券、基金重仓、大盘/中盘/小盘等）会被过滤。")
-        self._bullet(sec, "按股票代码缓存 30 分钟；网络失败静默降级为空标签，不影响行情和 AI。")
-        self._bullet(sec, "标签 chip 可点击（手型光标）：打开独立标签成分窗口；点「+N 全部」可查看全部标签。")
-        self._sub(sec, "标签成分窗口（2.0.0）")
-        self._bullet(sec, "左栏是该标签下全部 A 股（过滤 B 股），按涨跌幅降序；超过一屏时左栏内部滚动，"
-                          "顶部搜索只过滤当前标签成分，不会查全市场。")
-        self._bullet(sec, "每行右侧「+」直接加自选；顶部「AI 选股」手动触发标签内选股，"
-                          "规则初筛 20 只后交给大模型复核，结果按排名显示，点「全部」恢复全成分。")
-        self._bullet(sec, "右侧与详细窗口一致：分时/K线/周期/指标、五档逐笔、板块标签、狙击点位、AI 研判；"
-                          "点左栏股票切换，来源股票若不在成分中会选中第一只。")
-        self._bullet(sec, "成分来自东方财富板块接口，分页拉取并缓存 30 分钟；大板块首次打开可能需要几秒。")
-        self._sub(sec, "狙击点位（1.8.0）")
-        self._bullet(sec, "点位由程序按 180 根前复权日线计算，AI 不自由报价；"
-                          "AI 只能从带编号的候选里选，价格不能新增或改写。")
-        self._bullet(sec, "理想买入：现价下方最近的支撑区（MA5/MA10/MA20/MA60、"
-                          "近 20/60 日低点、前平台高点、0.382/0.5/0.618 回撤）。")
-        self._bullet(sec, "二次买入：理想区下方的下一档支撑；没有合适下一档时显示“—”，不硬凑；"
-                          "止损放在二次支撑下方 0.3–0.5 ATR，并参考 MA60/近低点与 6% 最大风险位；"
-                          "止盈用近 20/60 日高点、前平台高点或 1.618 扩展。")
-        self._bullet(sec, "AI 选点后由程序复核：二次买入必须低于理想买入、止损必须低于二次买入、"
-                          "止盈必须高于理想买入、风报比不足 1.5 或编号不存在时自动回退规则默认，"
-                          "右上角标「AI 选择 / 规则回退」。")
-        self._bullet(sec, "点位状态随 2 秒行情刷新：等待回踩、已进入区间、距止损、距止盈、计划失效；"
-                          "只做辅助参考，不构成投资建议。")
-        self._sub(sec, "AI 研判（详细窗口内）")
-        self._bullet(sec, "分模块：01 评分（0–100 + 区间）、02 推荐（动作 + 结论）、03 建议/理由、"
-                          "04 风险、05 观察计划（触发/失效/下次检查）、06 数据质量 + 免责声明。")
-        self._bullet(sec, "阶段按本地时钟判断：盘前 / 竞价 / 撮合 / 开盘 / 早盘 / 午间 / 盘中 / 尾盘 / 盘后 / 休市；"
-                          "Prompt 会带上当前阶段、持仓、行情/分时/K线/竞价和 MCP 摘要。")
-        self._bullet(sec, "评分口径：80–100 强烈买入、60–79 买入、40–59 观望、20–39 减仓、0–19 卖出；"
-                          "动作支持买入/加仓/持有/减仓/卖出/观望/回避/预警。评分与动作冲突时显示「口径待复核」。")
-        self._bullet(sec, "数据质量由程序本地计算：行情延迟/非今日、分时/竞价日期、基本面摘要缺失、"
-                          "五档/逐笔缺失、指数无盘口等；不让模型编造数据。")
-        self._bullet(sec, "启用狙击点位后，Prompt 追加规则候选编号；AI 只能返回 I/S/L/T 编号，"
-                          "不能写价格。程序负责复核，失败自动回退规则默认。")
-        self._bullet(sec, "AI 研判为手动触发：滚动到 AI 不会自动请求；点右上角「重新研判」或下方「立即研判」才调用模型。"
-                          "按代码+日期+阶段缓存；未启用或没填 API Key 时只显示设置入口，不请求接口。")
-        self._sub(sec, "鼠标操作")
-        self._bullet(sec, "拖动：按住左键左右拖动平移；双击复位到全览。")
-        self._bullet(sec, "单击：锁定十字光标，再单击解锁；竖线联动主图、成交量与指标区。")
-        self._bullet(sec, "点右侧五档价格：在主图画一条黄色价位线，再点同一价格取消。")
-        self._bullet(sec, "成交明细：滚轮上下翻；翻到最早一页会继续加载更早的逐笔。")
-        self._sub(sec, "刷新与数据")
-        self._bullet(sec, "行情 2 秒、分时 30 秒、逐笔 2 秒、K 线 60 秒；窗口不可见时暂停，"
-                          "不会在后台空跑。")
-        self._bullet(sec, "5日分时没有稳定的公开接口，程序从首次使用起按日本地累积；"
-                          "首日只显示 1 天，之后逐日补到 5 天。")
-        self._bullet(sec, "逐笔来自腾讯最近成交分页，不是 Level-2；免费接口可能有延迟。")
-        self._sub(sec, "窗口")
-        self._bullet(sec, "位置、大小与左栏宽度自动记忆；右上角「置顶」可切换是否总在最前；Esc 关闭。")
-        self._bullet(sec, "设置 → 外观「窗口不透明度」统一控制详细/标签/设置/帮助等窗口，40%–100%。")
-        self._p(sec, "K 线中的 MA5/MA10/MA20 颜色与图例一致；MACD 的 DIF/DEA、"
-                     "KDJ 的 K/D/J 也在指标区左上角标注。",
-                color=self.pal["muted"], pady=(6, 0))
-
-    # ---- 11 快捷键 ----
+    # ---- 04 快捷键 ----
     def _build_shortcuts(self, parent):
-        sec = self._card(parent, "11", "快捷键一览")
+        sec = self._card(parent, "04", "快捷键")
         for key, value in (
-                ("F1", "打开本使用帮助"),
-                ("Ctrl+Shift+S", "打开设置"),
-                ("Ctrl+M", "管理自选股"),
-                ("Ctrl+H", "持仓设置"),
-                ("Ctrl+Shift+M", "多算法模拟盘（Alpha158 / 算法 A / DUAL-1）"),
-                ("Ctrl+Shift+P", "打开多算法模拟盘并选中算法 A"),
-                ("Ctrl+Shift+D", "打开多算法模拟盘并选中 DUAL-1"),
-                ("Ctrl+C", "复制当前行情（需先点一下行情条）"),
-                ("F5", "重新加载 config.json"),
-                ("← / → / ↑ / ↓", "切换上一只 / 下一只自选"),
-                ("1 / 2 / 3", "个股卡 / 持仓总览 / 竞价评分卡"),
-                ("Enter", "打开当前悬停分区的大窗口（个股/指数）或持仓设置"),
-                ("T", "竞价卡 + 立即 AI 研判"),
-                ("Esc", "关闭详情卡或当前窗口"),
+                ("右键", "打开功能菜单"),
+                ("F1", "打开使用帮助"),
+                ("Ctrl + Shift + S", "打开设置"),
+                ("Ctrl + M", "管理自选股"),
+                ("Ctrl + H", "持仓设置"),
+                ("Ctrl + Shift + M", "多算法模拟盘"),
+                ("←  →", "切换上一只 / 下一只自选股"),
+                ("1  2  3", "弹出：股票详情卡 / 持仓总览 / 开盘前竞价卡"),
+                ("Enter", "打开大窗口"),
+                ("T", "弹出竞价卡并立刻让 AI 分析"),
+                ("Ctrl + C", "复制当前行情文字"),
+                ("F5", "重新读取 config.json（手动改过配置文件后用）"),
+                ("Esc", "关掉弹出的卡片或窗口"),
         ):
             self._kv(sec, key, value)
-        self._p(sec, "1 / 2 / 3 / T / Enter 需要鼠标停在行情条上；Ctrl 系列快捷键需要先让行情条获得焦点"
-                     "（单击一下即可）。", color=self.pal["muted"], pady=(6, 0))
+        self._p(sec, "← → 1 2 3 Enter T 这些单键，要先把鼠标停在行情条上再按；"
+                     "Ctrl 组合键要先单击一下行情条。", color=self.pal["muted"], pady=(6, 0))
 
-    # ---- 11 FAQ ----
-    def _build_faq(self, parent):
-        sec = self._card(parent, "12", "常见问题")
-        for q, a in (
-                ("行情不刷新 / 收盘后不动",
-                 "设置 → 行情 → 请求时段改成「全天请求」；交易时段模式下 16 点后和周末不请求。"),
-                ("行情条找不到了",
-                 "右键菜单「回到右下角」；换显示器后也用它复位。"),
-                ("文字看不清 / 背景太透",
-                 "设置 → 外观：提高文字不透明度或字号；背景不透明度调到 0% 可得纯文字模式。"),
-                ("任务栏位置被图标挡住",
-                 "关闭再开启「嵌入任务栏」，让它重新找空位；或直接拖到空位。"),
-                ("开机自启失败",
-                 "多为安全软件启动项防护。把程序目录加入信任区，或手动把快捷方式放进启动文件夹。"),
-                ("更新失败",
-                 "多为网络或 GitHub 限流。稍后重试，或手动下载 zip，只替换 exe 与 _internal。"),
-                ("持仓盈亏显示 -- 或 0",
-                 "没有持仓、非交易时段或行情尚未就绪时会这样；开盘后会自动更新。"),
-                ("被杀毒软件报毒",
-                 "打包 exe 常被误报。确认来自本项目发布页后，把程序目录加入信任区。"),
-                ("能否多开",
-                 "不建议。程序用 stock_bar.lock 限制单实例，多开会争抢配置与日志。"),
+    # ---- 05 名词 ----
+    def _build_terms(self, parent):
+        sec = self._card(parent, "05", "几个名词，一句话解释")
+        for term, meaning in (
+                ("自选股", "你关注的那几只股票，行情条左段显示的就是它们。"),
+                ("竞价卡", "每天 9:15–9:25 开盘前集合竞价的评分卡，给一个偏多 / 偏空的参考。"),
+                ("狙击点位", "程序按日 K 算出来的「理想买入区」和「止损价」，详细窗口右侧能看到。"),
+                ("强弱排序", "比较哪只股票最近 60 天涨得比大盘强。"),
+                ("收盘选股", "收盘后用海龟突破、放量突破等 7 种经典形态扫全市场。"),
+                ("Alpha158", "一个量化选股模型：每天从全市场打分，取前 20 名里波动最小的 5 只。"),
+                ("多算法模拟盘", "三套自动买卖策略各用一个虚拟账户跑，互不影响，用来看策略效果。"),
+                ("RPS", "相对强度：这只股票最近涨幅在所有股票里排在前面多少百分比。"),
         ):
-            self._p(sec, "Q： " + q, color=self.pal["text"], pady=(6, 1))
-            self._p(sec, "A： " + a, color=self.pal["text_dim"], pady=(0, 2))
-        self._p(sec, "数据来自免费公开行情接口，可能有延迟；所有评分、选股与 AI 结论仅供参考，"
-                     "不构成投资建议。", color=self.pal["warn"], pady=(10, 0))
+            self._kv(sec, term, meaning)
+        self._p(sec, "所有评分、选股结果和 AI 分析都只是参考，不是买卖建议。", color=self.pal["warn"], pady=(6, 0))
+
+    # ---- 06 常见问题 ----
+    def _build_faq(self, parent):
+        sec = self._card(parent, "06", "常见问题")
+        for q, a in (
+                ("行情不动了", "收盘后和周末默认不刷新。想一直刷新：设置 → 行情 → 请求时段，改成「全天请求」。"),
+                ("行情条找不到了", "右键菜单点「回到右下角」。换了显示器之后也用这个。"),
+                ("开机启动打不开", "多半是安全软件（比如火绒）拦了启动项。把程序所在文件夹加到信任区，再打开一次开关。"),
+                ("更新失败", "一般是网络问题。稍后再试，或者到项目主页手动下载新版本：退出程序，用新包里的 exe 和 _internal 文件夹覆盖旧的，config.json 不要动。"),
+                ("被杀毒软件报警", "打包的 exe 经常被误报。确认是从项目主页下载的，就把程序文件夹加入信任区。"),
+                ("能不能开两个", "不建议。程序一次只允许运行一个，开两个会互相抢配置文件。"),
+                ("持仓盈亏显示 --", "还没填持仓，或者还没开盘拿到价格。开盘后会自动更新。"),
+                ("拖窗口的时候内容不跟着动", "这是故意的：拖的过程中先不动内容，松手后立刻排好，这样拖起来不卡。"),
+        ):
+            self._p(sec, "问：" + q, color=self.pal["text"], pady=(6, 1))
+            self._p(sec, "答：" + a, color=self.pal["text_dim"], pady=(0, 2))
+        self._p(sec, "行情来自免费公开接口，可能有几秒延迟。", color=self.pal["muted"], pady=(10, 0))
 
 
 # ---------------- 自选股管理 ----------------
@@ -2738,7 +2847,7 @@ class SelectWindow(BaseDialog):
     key = "select"
 
     def __init__(self, app):
-        super().__init__(app, "收盘选股", 900, 720)
+        super().__init__(app, "收盘选股", 900, 720, min_size=(820, 560))
         setup_ttk(self.win, self.pal, self.fonts, self.S)     # 表格样式跟随主题
         self.header("收盘选股", "全市场初筛＋策略命中，收盘后运行效果最好；双击一行加入自选")
         pal = self.pal
@@ -2896,7 +3005,7 @@ class StrengthWindow(BaseDialog):
     key = "strength"
 
     def __init__(self, app):
-        super().__init__(app, "自选强弱排序", 780, 620)
+        super().__init__(app, "自选强弱排序", 780, 620, min_size=(760, 520))
         setup_ttk(self.win, self.pal, self.fonts, self.S)     # 表格样式跟随主题
         self.header("自选强弱排序", "按 60 日相对强度（RPS 近似）与竞价评分排序")
         pal = self.pal
@@ -2976,7 +3085,7 @@ class ScanWindow(BaseDialog):
     key = "scan"
 
     def __init__(self, app):
-        super().__init__(app, "当日异动扫描", 780, 640)
+        super().__init__(app, "当日异动扫描", 780, 640, min_size=(760, 540))
         setup_ttk(self.win, self.pal, self.fonts, self.S)     # 表格样式跟随主题
         self.header("当日异动扫描", "全市场筛选：涨幅 ≥4% 且成交额 ≥2 亿，按涨幅降序")
         pal = self.pal
@@ -3058,7 +3167,7 @@ class ManageStocksWindow(BaseDialog):
     key = "manage"
 
     def __init__(self, app):
-        super().__init__(app, "管理自选股", 860, 650)
+        super().__init__(app, "管理自选股", 860, 650, min_size=(780, 520))
         self.header("管理自选股", "搜索添加、排序与移除，保存后立即生效")
         self.results: list[D.Symbol] = []
         self.pending: list[D.Symbol] = []
@@ -3340,7 +3449,7 @@ class HoldingsWindow(BaseDialog):
     def __init__(self, app):
         lay = app.cfg.get("holdings_layout")
         self._lay = lay if isinstance(lay, dict) else {}
-        super().__init__(app, "持仓设置 · 模拟盘", 880, 816)
+        super().__init__(app, "持仓设置 · 模拟盘", 880, 816, min_size=(760, 600))
         self.header("持仓设置 · 模拟盘",
                     "买入、卖出填成交价，费用按费率自动估算，盈亏自动累计")
         self.selected = None

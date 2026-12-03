@@ -192,9 +192,12 @@ class Switch(tk.Canvas):
         self.bind("<Enter>", lambda e: self._draw())
         self.bind("<Leave>", lambda e: self._draw())
         self._hover = False
+        self.enabled = True               # False 时点击无效(用于后台处理中)
         self._animate_to(self._pos)
 
     def _toggle(self, _event=None):
+        if not self.enabled:
+            return
         self.value = not self.value
         self._animate_to(1.0 if self.value else 0.0)
         if callable(self.command):
@@ -240,6 +243,14 @@ class Switch(tk.Canvas):
         self._pos = 1.0 if self.value else 0.0
         self._draw()
 
+    def set_enabled(self, flag):
+        """禁用后点击无效(后台处理中), 光标变为普通箭头。"""
+        self.enabled = bool(flag)
+        try:
+            self.config(cursor="hand2" if self.enabled else "arrow")
+        except tk.TclError:
+            pass
+
 
 # ---------------- 滑杆 ----------------
 class Slider(tk.Canvas):
@@ -255,6 +266,7 @@ class Slider(tk.Canvas):
         self.suffix = suffix
         self.w = int(width * scale)
         self.h = int(height * scale)
+        self._default_w = self.w
         super().__init__(master, width=self.w, height=self.h,
                          bg=bg or pal["panel_alt"], highlightthickness=0, bd=0, cursor="hand2")
         self.bind("<Button-1>", self._on_press)
@@ -296,6 +308,14 @@ class Slider(tk.Canvas):
     def set(self, value):
         self.value = value
         self._draw()
+
+    def set_width(self, w):
+        """行宽变化时伸缩轨道(右侧数值区始终保留), 不让数值被容器裁掉。"""
+        w = int(max(60 * self.scale, w))
+        if w != self.w:
+            self.w = w
+            self.configure(width=w)
+            self._draw()
 
     def _draw(self):
         self.delete("all")

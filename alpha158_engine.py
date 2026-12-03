@@ -2,7 +2,7 @@
 """Alpha158-LGBM low-vol 5 live inference engine for StockPick.
 
 Usage:
-  python alpha158_engine.py bootstrap --data alpha158_p1_data/alg_main_data.json
+  python alpha158_engine.py bootstrap --data data/alpha158_p1_data/alg_main_data.json
   python alpha158_engine.py select --db alpha158_live.sqlite --models alpha158_models.pkl
   python alpha158_engine.py sync --db alpha158_live.sqlite --workers 6
 """
@@ -181,7 +181,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("bootstrap")
     b.add_argument("--db", default=os.path.join(HERE, "alpha158_live.sqlite"))
-    b.add_argument("--data", default=os.path.join(HERE, "alpha158_p1_data", "alg_main_data.json"))
+    b.add_argument("--data", default=os.path.join(HERE, "data", "alpha158_p1_data", "alg_main_data.json"))
     b.set_defaults(func=bootstrap)
     s = sub.add_parser("select")
     s.add_argument("--db", default=os.path.join(HERE, "alpha158_live.sqlite"))

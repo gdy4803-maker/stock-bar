@@ -54,7 +54,7 @@ from sb_widgets import MenuPopup
 
 APP_NAME = "股票智能选股悬浮窗"
 APP_NAME_EN = "StockPick"
-APP_VERSION = "2.1.4"
+APP_VERSION = "2.2.0"
 REPO_URL = "https://github.com/gdy4803-maker/stock-bar"
 
 if getattr(sys, "frozen", False):
@@ -488,7 +488,8 @@ def _write_sched_task() -> bool:
     return ok
 
 
-def _remove_sched_task() -> None:
+def _remove_sched_task() -> bool:
+    """删除计划任务, 返回 True 表示删除后仍然存在(被拦截)。"""
     try:
         subprocess.run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"],
                        capture_output=True, timeout=20)
@@ -502,9 +503,11 @@ def _remove_sched_task() -> None:
                 capture_output=True, timeout=30)
         except Exception:
             pass
+    return _sched_task_exists()
 
 
-def is_autostart() -> bool:
+def _autostart_fast_paths() -> bool:
+    """不跑 schtasks 子进程的自启检查(启动文件夹 / 注册表 Run), 毫秒级。"""
     if any(os.path.exists(p) for p in STARTUP_FILES):
         return True
     if winreg is not None:
@@ -514,7 +517,11 @@ def is_autostart() -> bool:
             return True
         except Exception:
             pass
-    return _sched_task_exists()
+    return False
+
+
+def is_autostart() -> bool:
+    return _autostart_fast_paths() or _sched_task_exists()
 
 
 def set_autostart(enabled: bool) -> bool:
@@ -534,8 +541,9 @@ def set_autostart(enabled: bool) -> bool:
             except Exception:
                 pass
         _remove_startup_vbs()
-        _remove_sched_task()
-        return not is_autostart()
+        still_task = _remove_sched_task()
+        # 复用 _remove_sched_task 内部已有的查询结果, 不再额外跑一次 schtasks /query
+        return not (_autostart_fast_paths() or still_task)
 
     errors = []
     # 1) 注册表
@@ -1025,12 +1033,32 @@ class StockBar:
                 force_topmost(self._card.win)
             if self._menu is not None:
                 force_topmost(self._menu)
-            for dlg in list(self._dialogs.values()):
+            # 对话框按"最近激活顺序"压栈: 最后点过的窗口最后压, 才会待在最上面。
+            # 以前按字典(打开)顺序, 每次点行情条都会把后打开的窗口重新压到用户正在用的窗口上。
+            for dlg in self._dialog_order():
                 win = getattr(dlg, "win", None)
-                if win is not None:
+                if win is not None and getattr(dlg, "_dialog_topmost", True):
                     force_topmost(win)
         except tk.TclError:
             pass
+
+    # ---- 对话框激活顺序(决定多个窗口重叠时谁在上面) ----
+    def _dialog_order(self):
+        alive = []
+        for dlg in getattr(self, "_dialog_z", []):
+            win = getattr(dlg, "win", None)
+            if win is not None and win.winfo_exists():
+                alive.append(dlg)
+        self._dialog_z = alive
+        return alive
+
+    def _dialog_touch(self, dlg):
+        z = [d for d in getattr(self, "_dialog_z", []) if d is not dlg]
+        z.append(dlg)
+        self._dialog_z = z
+
+    def _dialog_forget(self, dlg):
+        self._dialog_z = [d for d in getattr(self, "_dialog_z", []) if d is not dlg]
 
     def _render_bar(self, force: bool = False):
         if not self.root.winfo_exists():
@@ -2188,11 +2216,40 @@ class StockBar:
             import traceback
             self._log("打开窗口失败:\n" + traceback.format_exc())
 
+    # ---- 开机自启状态 ----
+    # is_autostart() 最终会跑一次 `schtasks /query` 子进程，在部分机器(有安全软件拦截子进程时)
+    # 要等 5 秒以上。设置页画界面时绝不能同步等它，所以改为后台探测 + 缓存。
+    def _probe_autostart(self):
+        try:
+            state = bool(is_autostart())
+        except Exception:
+            state = False
+        self._autostart_state = state
+
+    def autostart_state(self, wait=False):
+        """返回缓存的开机自启状态。未探测完: wait=False 立即返回 None(并触发后台探测),
+        wait=True 阻塞到有结果(仅用于用户主动操作后的校验)。"""
+        if getattr(self, "_autostart_state", None) is None:
+            if wait:
+                self._probe_autostart()
+            elif not getattr(self, "_autostart_probing", False):
+                self._autostart_probing = True
+                def run():
+                    try:
+                        self._probe_autostart()
+                    finally:
+                        self._autostart_probing = False
+                threading.Thread(target=run, daemon=True).start()
+        return getattr(self, "_autostart_state", None)
+
     def is_autostart(self) -> bool:
-        return is_autostart()
+        """需要确定值时调用(会阻塞到探测完成)；界面绘制请用 autostart_state()。"""
+        return bool(self.autostart_state(wait=True))
 
     def set_autostart(self, enabled: bool) -> bool:
         ok = set_autostart(enabled)
+        if ok:
+            self._autostart_state = bool(enabled)
         if not ok:
             self._log("写入开机自启失败")
         return ok

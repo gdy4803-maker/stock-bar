@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import math
+import os
 import queue
+import sqlite3
 import threading
 import time
 import tkinter as tk
@@ -33,20 +35,10 @@ PERIODS = [("minute", "分时"), ("5day", "5日"), ("day", "日K"),
 INDICATORS = [("vol", "量"), ("macd", "MACD"), ("kdj", "KDJ")]
 
 
-def minute_pos(t: str) -> int:
-    """HH:MM -> 交易分钟序(9:30=0, 11:30=120, 13:00=120, 15:00=240)。"""
-    try:
-        hh, mm = int(t[:2]), int(t[3:5])
-    except Exception:
-        return 0
-    mins = hh * 60 + mm
-    if mins <= 9 * 60 + 25:
-        return 0
-    if mins <= 11 * 60 + 30:
-        return max(0, min(120, mins - (9 * 60 + 30)))
-    if mins < 13 * 60:
-        return 120
-    return min(240, 120 + (mins - 13 * 60))
+def minute_pos(t: str, session: str = "a", first: str = "") -> int:
+    """分时点 -> 交易分钟序。A股 9:30=0..15:00=240(午休压缩); 港股 ..16:00=330;
+    美股点位为北京时间标签, 按相对开盘的分钟数定位(夏令时自动适应)。"""
+    return D.minute_pos(t, session, 0, first)
 
 
 def ema(values, n: int):
@@ -102,6 +94,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
     """可缩放、可切换周期、带十字光标与五档/逐笔的详细窗口。"""
 
     key = "stock_detail"
+    remember_geometry = False       # 使用 _layout_prefix 各自的 detail_geometry
 
     def __init__(self, app, code: str, scope_tag=None, layout_prefix: str = "detail"):
         self.app = app
@@ -518,6 +511,10 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self.level_source = tk.Label(head, text="规则候选", bg=pal["panel_alt"],
                                      fg=pal["faint"], font=F.tiny())
         self.level_source.pack(side="right")
+        self.level_retry = tk.Label(head, text="重算", bg=pal["panel_alt"],
+                                    fg=pal["accent"], font=F.tiny(), cursor="hand2")
+        self.level_retry.pack(side="right", padx=(0, int(10 * S)))
+        self.level_retry.bind("<Button-1>", lambda e: self._retry_levels())
         tk.Frame(self.level_panel, bg=pal["border"], height=1).pack(
             fill="x", padx=int(14 * S))
         self.level_canvas = tk.Canvas(
@@ -1511,14 +1508,55 @@ class StockDetailWindow(sb_ui.BaseDialog):
         )
 
     def _daily_bars(self, code: str, count: int = 180) -> list:
-        """详细窗口的日线缓存: 点位与 AI 共用，5 分钟内不重复请求。"""
+        """详细窗口的日线缓存: 点位与 AI 共用，5 分钟内不重复请求。
+
+        网络日线少于 30 根时，用本地 Alpha158 日线库兜底；两者都没有才显示不足。
+        """
         rec = self._daily_bars_cache.get(code)
         if rec and time.time() - rec[0] < 300.0:
             return list(rec[1])
-        bars = D.fetch_kline(code, "day", count)
+        bars = []
+        try:
+            bars = D.fetch_kline(code, "day", count)
+        except Exception:
+            bars = []
+        if len(bars) < 30:
+            local = self._daily_bars_from_db(code, count)
+            if len(local) > len(bars):
+                bars = local
         if bars:
             self._daily_bars_cache[code] = (time.time(), list(bars))
         return bars
+
+    def _daily_bars_from_db(self, code: str, count: int = 180) -> list:
+        """从 alpha158_live.sqlite 读取前复权日线，网络失败时兜底。"""
+        base = str(getattr(self.app, "base_dir", "") or "")
+        path = os.path.join(base, "alpha158_live.sqlite")
+        if not base or not os.path.isfile(path):
+            return []
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"),
+                                  uri=True, timeout=1.0)
+            try:
+                rows = con.execute(
+                    "SELECT date, q_o, q_c, q_h, q_l, raw_v, raw_amt "
+                    "FROM bars WHERE code = ? ORDER BY date DESC LIMIT ?",
+                    (code, max(30, int(count)))).fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return []
+        out = []
+        for d, o, c, h, l, v, amt in reversed(rows):
+            try:
+                if min(float(o), float(c), float(h), float(l)) <= 0:
+                    continue
+                out.append(D.KlineBar(
+                    date=str(d), open=float(o), close=float(c), high=float(h),
+                    low=float(l), volume=float(v or 0), amount=float(amt or 0)))
+            except (TypeError, ValueError):
+                continue
+        return out
 
     def set_scope(self, tag, code: str | None = None):
         """切换标签成分范围（单例标签窗口复用）。"""
@@ -1608,7 +1646,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
             pass
 
     def _start_aux(self):
-        """后台拉板块标签和日线，先渲染规则候选；AI 选点随后覆盖。"""
+        """后台拉板块标签和日线。先出日线/狙击点位，再补板块标签，避免标签请求拖住点位。"""
         code = self.code
         if not code or D.is_index_code(code):
             return
@@ -1625,23 +1663,51 @@ class StockDetailWindow(sb_ui.BaseDialog):
         q = self.q
 
         def work():
-            tags = []
+            # 1) 先日线 → 规则点位，立即回主线程
             plan = None
-            try:
-                tags = SEC.fetch_tags(code)
-            except Exception:
-                tags = []
+            bars = []
             try:
                 bars = self._daily_bars(code, 180)
                 plan = LV.build_plan(code, bars, q, is_index=False)
             except Exception:
                 plan = None
+            if plan is None:
+                try:
+                    plan = LV.build_plan(code, [], q, is_index=False)
+                except Exception:
+                    plan = None
+            if plan is not None:
+                if not bars:
+                    plan.note = "日线拉取失败，点击右上角「重算」"
+                elif len(bars) < 30:
+                    plan.note = "日线只有 %d 根（新上市/停牌），暂不计算" % len(bars)
             try:
-                self._async_q.put(("aux", gen, code, tags, plan))
+                self._async_q.put(("levels", gen, code, plan))
+            except Exception:
+                pass
+            # 2) 再拉板块标签；失败不影响点位
+            tags = []
+            try:
+                tags = SEC.fetch_tags(code)
+            except Exception:
+                tags = []
+            try:
+                self._async_q.put(("tags", gen, code, list(tags or [])))
+                self._async_q.put(("aux_done", gen, code))
             except Exception:
                 pass
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _retry_levels(self):
+        """强制清缓存，重新拉日线并生成狙击点位。"""
+        self._daily_bars_cache.pop(self.code, None)
+        self._level_plan = None
+        self._level_ts = 0.0
+        self._aux_busy = False
+        self._aux_gen += 1
+        self._draw_levels()
+        self._start_aux()
 
     def _apply_ai_points(self, result):
         plan = self._level_plan
@@ -2158,6 +2224,27 @@ class StockDetailWindow(sb_ui.BaseDialog):
                     else:
                         self._set_pick_status("AI 失败 · 规则初筛")
                         self._left_note("AI 未返回（%s），保留规则候选" % (err or "未知错误"))
+                elif kind == "levels":
+                    _, gen, code, plan = msg
+                    if gen == self._aux_gen and code == self.code:
+                        self._level_plan = plan
+                        self._level_ts = time.time()
+                        self._draw_levels()
+                        self._apply_ai_points(self._ai_result)
+                elif kind == "tags":
+                    _, gen, code, tags = msg
+                    if gen == self._aux_gen and code == self.code:
+                        self._sector_tags = list(tags or [])
+                        self._draw_tags()
+                        try:
+                            self._bind_page_wheel(self.page_inner)
+                            self.page_inner.after_idle(self._sync_page)
+                        except tk.TclError:
+                            pass
+                elif kind == "aux_done":
+                    _, gen, code = msg
+                    if gen == self._aux_gen and code == self.code:
+                        self._aux_busy = False
                 elif kind == "aux":
                     _, gen, code, tags, plan = msg
                     if gen == self._aux_gen and code == self.code:
@@ -2322,7 +2409,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
                      ("最低", D.fmt_price(q.low, q.dp)), ("昨收", D.fmt_price(q.prev_close, q.dp)),
                      ("成交量", vol_txt), ("成交额", amt_txt),
                      ("振幅", "%.2f%%" % q.amplitude if q.amplitude else "-"),
-                     ("时间", D.fmt_quote_time(q.time))]
+                     ("时间", D.fmt_quote_time_disp(q.time, q.code))]
         else:
             stats = [("今开", D.fmt_price(q.open, q.dp)), ("最高", D.fmt_price(q.high, q.dp)),
                      ("最低", D.fmt_price(q.low, q.dp)), ("昨收", D.fmt_price(q.prev_close, q.dp)),
@@ -2372,7 +2459,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
                     ("成交额", D.fmt_amount(q.amount)),
                     ("成交量", vol_txt),
                     ("振幅", "%.2f%%" % q.amplitude if q.amplitude else "-"),
-                    ("时间", D.fmt_quote_time(q.time))]
+                    ("时间", D.fmt_quote_time_disp(q.time, q.code))]
             y = int(36 * S)
             for k, v in rows:
                 c.create_text(pad, y, text=k, anchor="w", fill=pal["muted"], font=F.tiny())
@@ -2422,7 +2509,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
                 ("成交量", D.fmt_quote_volume(q.code, q.volume)),
                 ("成交额", D.fmt_quote_amount(q.code, q.amount)),
                 ("振幅", "%.2f%%" % q.amplitude if q.amplitude else "-"),
-                ("时间", D.fmt_quote_time(q.time)),
+                ("时间", D.fmt_quote_time_disp(q.time, q.code)),
             ]
             y = int(36 * S)
             for k, v in rows:
@@ -2600,22 +2687,31 @@ class StockDetailWindow(sb_ui.BaseDialog):
                 (x1, y1 + int(total_h * 0.56), x2, y1 + int(total_h * 0.72)),
                 (x1, y1 + int(total_h * 0.76), x2, y2))
 
+    def _sess_min(self) -> int:
+        """当前代码一个交易日的分钟数(A股 240 / 港股 330 / 美股 390)。"""
+        return D.SESSION_MINUTES.get(D.session_of(self.code), 240)
+
     def _minute_arrays(self, five=False):
         days = self._five_days if five else ([self._series] if self._series else [])
         pts, avgs, vols, xs, day_marks, day_bases = [], [], [], [], [], []
+        MIN = self._sess_min()
         for di, s in enumerate(days):
             if not s:
                 continue
+            if not getattr(self, "_min_base", "") and s.points:
+                self._min_base = s.points[0][0]          # 美股: 首个点=开盘的北京时间
             prev = s.prev_close or (self.q.prev_close if self.q else 0.0)
             day_bases.append(prev)
+            sess = getattr(s, "session", None) or D.session_of(s.code)
+            first = s.points[0][0] if s.points else ""
             for i, (t, p) in enumerate(s.points):
-                pos = di * MINUTES + minute_pos(t)
+                pos = di * MIN + minute_pos(t, sess, first)
                 xs.append(pos)
                 pts.append(p)
                 avgs.append(s.avg_prices[i] if i < len(s.avg_prices) else p)
                 vols.append(s.volumes[i] if i < len(s.volumes) else 0.0)
             if five:
-                day_marks.append((di * MINUTES, s.date))
+                day_marks.append((di * MIN, s.date))
         return pts, avgs, vols, xs, day_bases, day_marks
 
     def _draw_minute(self, five=False):
@@ -2633,7 +2729,9 @@ class StockDetailWindow(sb_ui.BaseDialog):
             c.create_rectangle(ind_r[0], ind_r[1], ind_r[2], ind_r[3],
                                outline=pal["border_soft"], width=1)
         pts, avgs, vols, xs, day_bases, marks = self._minute_arrays(five)
-        total = max(MINUTES * max(1, len(day_bases) if five else 1), 1)
+        MIN = self._sess_min()
+        sess = D.session_of(self.code)
+        total = max(MIN * max(1, len(day_bases) if five else 1), 1)
         base_prev = day_bases[-1] if day_bases else 0.0
         if not pts:
             c.create_text((x1 + x2) / 2, (y1 + y2) / 2, text="分时数据加载中…" if self._series is None
@@ -2682,15 +2780,17 @@ class StockDetailWindow(sb_ui.BaseDialog):
                       anchor="e", fill=pal["muted"], font=F.tiny())
         c.create_text(x1 - int(4 * S), y2 - int(7 * S), text=D.fmt_price(lo, dp),
                       anchor="e", fill=pal["muted"], font=F.tiny())
-        # 时间刻度
-        ticks = [0, 30, 60, 90, 120, 150, 180, 210, 240]
+        # 时间刻度(A股 9:30-15:00 / 港股 9:30-16:00 / 美股按美东时间 9:30-16:00)
+        ticks = ([0, 60, 120, 180, 240, 300, 330] if sess == "hk"
+                 else ([0, 60, 120, 180, 240, 300, 360, 390] if sess == "us"
+                       else [0, 30, 60, 90, 120, 150, 180, 210, 240]))
         for m in ticks:
             if five and len(day_bases) > 1:
                 continue
             if start <= m <= end:
                 xx = px(m)
                 c.create_line(xx, y1, xx, y2, fill=pal["border_soft"], dash=(2, 3))
-                anchor = "nw" if m == 0 else ("ne" if m == MINUTES else "n")
+                anchor = "nw" if m == 0 else ("ne" if m == MIN else "n")
                 c.create_text(xx, y2 + int(6 * S), text=self._hm(m), anchor=anchor,
                               fill=pal["faint"], font=F.tiny())
         if five and len(day_bases) > 1:
@@ -2704,7 +2804,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
         # 昨收线(5日只画最新一天, 历史天各有昨收, 全画会糊)
         if base_prev:
             yy = py(base_prev)
-            lx = px((len(day_bases) - 1) * MINUTES) if five else x1
+            lx = px((len(day_bases) - 1) * MIN) if five else x1
             c.create_line(lx, yy, x2, yy, fill=pal["muted"], dash=(4, 3))
             c.create_text(lx + int(3 * S), yy - int(3 * S), text="昨收 " + D.fmt_price(base_prev, 2),
                           anchor="sw", fill=pal["muted"], font=F.tiny())
@@ -2713,7 +2813,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
         groups = []
         if five:
             for di in range(len(self._five_days)):
-                groups.append([v for v in visible if (di * MINUTES) <= v[0] < ((di + 1) * MINUTES)])
+                groups.append([v for v in visible if (di * MIN) <= v[0] < ((di + 1) * MIN)])
         else:
             groups = [visible]
         for gi, group in enumerate(groups):
@@ -2778,12 +2878,13 @@ class StockDetailWindow(sb_ui.BaseDialog):
                       "px": px, "py": py}
 
     def _hm(self, m):
-        m = int(m)
-        if m <= 120:
-            mins = 9 * 60 + 30 + m
-        else:
-            mins = 13 * 60 + (m - 120)
-        return "%02d:%02d" % (mins // 60, mins % 60)
+        """交易分钟序 -> 钟点文字。A股/港股按各自时段; 美股按实际北京时间(随夏令时变化)。"""
+        sess = D.session_of(self.code)
+        if sess == "us":
+            base = getattr(self, "_min_base", "") or (
+                self._series.points[0][0] if self._series and self._series.points else "")
+            return D.shift_hhmm(base, m) or D.pos_to_hhmm(m, "us")
+        return D.pos_to_hhmm(m, sess)
 
     def _kline_label(self, date: str) -> str:
         date = str(date or "")
@@ -3118,7 +3219,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
             avg = p["avgs"][i]
             vol = p["vols"][i]
             tt = self._time_of_index(p["xs"][i], p.get("five"))
-            day = int(p["xs"][i]) // MINUTES
+            day = int(p["xs"][i]) // self._sess_min()
             bases = p.get("day_bases") or []
             base = bases[day] if day < len(bases) else (p.get("base") or 0)
             pct = (price - base) / base * 100 if base else 0
@@ -3146,9 +3247,12 @@ class StockDetailWindow(sb_ui.BaseDialog):
                       fill=pal["text_dim"], font=F.tiny(), tags="cross")
 
     def _time_of_index(self, xv, five=False):
-        day = int(xv) // MINUTES
-        m = int(xv) % MINUTES
+        MIN = self._sess_min()
+        day = int(xv) // MIN
+        m = int(xv) % MIN
         hm = self._hm(m)
+        if D.session_of(self.code) == "us":
+            hm += " 北京时间"
         if five and day < len(self._five_days):
             return self._five_days[day].date[4:6] + "-" + self._five_days[day].date[6:] + " " + hm
         return hm
@@ -3172,3 +3276,4 @@ class TagStockWindow(StockDetailWindow):
 
     def __init__(self, app, tag, code: str):
         super().__init__(app, code, scope_tag=tag, layout_prefix="tag_stock")
+

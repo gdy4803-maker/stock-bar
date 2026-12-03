@@ -165,6 +165,98 @@ class MinuteSeries:
     volumes: list = field(default_factory=list)      # 每分钟成交量(手)
     amounts: list = field(default_factory=list)      # 每分钟成交额(元)
     avg_prices: list = field(default_factory=list)   # 每分钟累计均价
+    # 交易时段: "a"=A股 9:30-11:30/13:00-15:00(240分) "hk"=港股 9:30-12:00/13:00-16:00(330分)
+    #           "us"=美股 9:30-16:00(390分, 点位标签为北京时间, 按相对开盘的分钟数定位)
+    session: str = "a"
+
+
+# 各市场的交易分钟数(分时图 X 轴总长度)
+SESSION_MINUTES = {"a": 240, "hk": 330, "us": 390}
+
+
+def session_of(code: str) -> str:
+    code = str(code or "")
+    if code.startswith("hk"):
+        return "hk"
+    if code.startswith("us"):
+        return "us"
+    return "a"
+
+
+def _hhmm(t: str) -> int:
+    try:
+        return int(str(t)[:2]) * 60 + int(str(t)[3:5])
+    except (TypeError, ValueError):
+        return -1
+
+
+def minute_pos(t: str, session: str = "a", idx: int = 0, first: str = "") -> int:
+    """把一个分时点映射成"交易分钟序"(0..SESSION_MINUTES[session])。
+
+    - A股: 9:30=0, 11:30=120, 午休压缩, 13:00=120, 15:00=240
+    - 港股: 9:30=0, 12:00=150, 午休压缩, 13:00=150, 16:00=330
+    - 美股: 点位标签是北京时间(冬令 22:30-05:00 / 夏令 21:30-04:00), 不能按钟点映射;
+            用"相对第一个点(开盘)经过的分钟数"定位, 夏令时切换自动适应。
+    """
+    total = SESSION_MINUTES.get(session, 240)
+    if session == "us":
+        cur, base = _hhmm(t), _hhmm(first or t)
+        if cur < 0 or base < 0:
+            return 0
+        d = (cur - base) % 1440
+        return max(0, min(total, d))
+    mins = _hhmm(t)
+    if mins < 0:
+        return 0
+    if session == "hk":
+        if mins <= 12 * 60:
+            return max(0, min(150, mins - (9 * 60 + 30)))
+        if mins < 13 * 60:
+            return 150
+        return max(0, min(total, 150 + mins - 13 * 60))
+    if mins <= 11 * 60 + 30:
+        return max(0, min(120, mins - (9 * 60 + 30)))
+    if mins < 13 * 60:
+        return 120
+    return max(0, min(total, 120 + mins - 13 * 60))
+
+
+def session_range(session: str = "a", first_label: str = "") -> tuple:
+    """分时图两端的时间文字(实际时区)。
+
+    美股按首个点的北京时间标签推：开盘那一点就是标签时间，收盘 = 开盘 + 390 分钟
+    （夏令时 21:30–04:00 / 冬令时 22:30–05:00，自动跟随）。
+    """
+    if session == "us":
+        base = _hhmm(first_label) if first_label else -1
+        if base < 0:
+            return ("", "")
+        end = (base + SESSION_MINUTES["us"]) % 1440
+        return ("%02d:%02d" % (base // 60, base % 60), "%02d:%02d" % (end // 60, end % 60))
+    if session == "hk":
+        return ("09:30", "16:00")
+    return ("09:30", "15:00")
+
+
+def shift_hhmm(base: str, minutes: int) -> str:
+    """从某个 HH:MM 起偏移若干分钟(跨午夜取模), 用于美股按北京时间标刻度。"""
+    m0 = _hhmm(base)
+    if m0 < 0:
+        return ""
+    m = (m0 + int(minutes)) % 1440
+    return "%02d:%02d" % (m // 60, m % 60)
+
+
+def pos_to_hhmm(pos: int, session: str = "a") -> str:
+    pos = int(pos)
+    if session == "hk":
+        mins = (9 * 60 + 30 + pos) if pos <= 150 else (13 * 60 + pos - 150)
+    elif session == "us":
+        mins = 9 * 60 + 30 + pos
+    else:
+        mins = (9 * 60 + 30 + pos) if pos <= 120 else (13 * 60 + pos - 120)
+    mins %= 1440
+    return "%02d:%02d" % (mins // 60, mins % 60)
 
 
 @dataclass(slots=True)
@@ -903,9 +995,192 @@ def fetch_minutes(code: str, timeout: float = 4.0) -> MinuteSeries | None:
             avg_prices.append(run_pv / run_v)
         else:
             avg_prices.append(sum(x[1] for x in points[:i + 1]) / (i + 1))
+    session = session_of(code)
+    if session == "us" and len(points) < 5:
+        # 腾讯普通 minute 接口对美股只给 1 个点(收盘价), 分时图会只剩一个点。
+        # 先走腾讯专门的 usMinute 接口(美东 09:30–16:00 完整 391 点, 带夏/冬令时标记),
+        # 失败再退东财分时; 两个都失败时保留腾讯的 1 个点以免空白。
+        for fetcher in (_fetch_minutes_tx_us, _fetch_minutes_em_us):
+            try:
+                em = fetcher(code, timeout)
+            except Exception:
+                em = None
+            if em is not None:
+                return em
     return MinuteSeries(code=code, points=points, prev_close=prev_close,
                         date=str(inner.get("date") or ""),
-                        volumes=volumes, amounts=amounts, avg_prices=avg_prices)
+                        volumes=volumes, amounts=amounts, avg_prices=avg_prices,
+                        session=session)
+
+
+def _nth_sunday(year: int, month: int, n: int):
+    """某年某月的第 n 个周日(1-based)。"""
+    import datetime as _dt
+    d = _dt.date(year, month, 1)
+    d += _dt.timedelta(days=(6 - d.weekday()) % 7)      # 本月第一个周日
+    return d + _dt.timedelta(weeks=n - 1)
+
+
+def _us_et_offset(season_hint="", date_str="") -> int:
+    """美东 -> 北京 的小时差: 冬令时(EST) 13 小时, 夏令时(EDT) 12 小时。"""
+    hint = str(season_hint or "").lower()
+    if "summer" in hint or "edt" in hint:
+        return 12
+    if "winter" in hint or "est" in hint:
+        return 13
+    import datetime as _dt
+    try:
+        d = _dt.datetime.strptime(str(date_str), "%Y%m%d").date()
+    except (TypeError, ValueError):
+        d = _dt.date.today()
+    # 美国夏令时: 3 月第二个周日 ~ 11 月第一个周日
+    return 12 if _nth_sunday(d.year, 3, 2) <= d < _nth_sunday(d.year, 11, 1) else 13
+
+
+def _fetch_minutes_tx_us(code: str, timeout: float = 5.0) -> MinuteSeries | None:
+    """腾讯美股分时: data.usQQQ.data.data = ["0930 666.85 1589895", ...] (美东时间, 累计量)。
+    转成北京时间标签后返回, 横轴仍按 390 分钟定位。"""
+    url = "https://web.ifzq.gtimg.cn/appstock/app/usMinute/query?code=%s" % code
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    node = ((obj or {}).get("data") or {}).get(code) or {}
+    rows = ((node.get("data") or {}).get("data")) or []
+    if len(rows) < 5:
+        return None
+    qt = node.get("qt") or {}
+    season = None
+    try:
+        seasons = qt.get("v_usSeason") or []
+        for tok in seasons:                      # ["summer^20260308", "winter^20261101", "winter", ...]
+            if isinstance(tok, str) and "^" not in tok and tok:
+                season = tok
+    except Exception:
+        season = None
+    if not season:
+        season = (node.get("pandata") or {}).get("season")
+    date = str((node.get("data") or {}).get("date") or "").replace("-", "")
+    off = _us_et_offset(season, date)
+    points, vols, amts, avg_prices = [], [], [], []
+    run_v, run_a = 0.0, 0.0
+    prev_cum = 0.0
+    for row in rows:
+        parts = str(row).split()
+        if len(parts) < 2:
+            continue
+        hm = parts[0].strip()
+        if len(hm) < 4 or not hm.isdigit():
+            continue
+        try:
+            price = float(parts[1])
+            cum = float(parts[2]) if len(parts) > 2 else 0.0
+        except ValueError:
+            continue
+        et_min = int(hm[:2]) * 60 + int(hm[2:4])
+        bj = (et_min + off * 60) % 1440           # 美东 -> 北京时间
+        points.append(("%02d:%02d" % (bj // 60, bj % 60), price))
+        step = max(0.0, cum - prev_cum)           # 接口第三列是当日累计成交量
+        prev_cum = cum
+        run_v += step
+        step_amt = step * price
+        run_a += step_amt
+        vols.append(step)
+        amts.append(step_amt)
+        avg_prices.append(run_a / run_v if run_v > 0 else price)
+    if len(points) < 5:
+        return None
+    arr = qt.get(code) or []
+    try:
+        prev_close = float(arr[4]) if len(arr) > 4 and arr[4] else 0.0
+    except (TypeError, ValueError):
+        prev_close = 0.0
+    date = str((node.get("data") or {}).get("date") or "").replace("-", "")
+    return MinuteSeries(code=code, points=points, prev_close=prev_close, date=date,
+                        volumes=vols, amounts=amts, avg_prices=avg_prices, session="us")
+
+
+# 东财分时接口: 多个域名轮询, 单个域名经常直接断开连接
+_EM_TREND_HOSTS = ("18.push2his.eastmoney.com", "91.push2his.eastmoney.com",
+                  "push2his.eastmoney.com")
+_EM_US_MARKET = {"OQ": "105", "AM": "107", "N": "106"}   # 腾讯交易所后缀 -> 东财市场前缀
+_EM_US_SECID: dict[str, str] = {}
+
+
+def _em_us_candidates(code: str) -> list[str]:
+    sym = code[2:] if code.lower().startswith("us") else code
+    out = []
+    cached = _EM_US_SECID.get(code)
+    if cached:
+        out.append(cached)
+    suffix = _US_KLINE_SUFFIX.get(code)
+    markets = ([_EM_US_MARKET[suffix]] if suffix in _EM_US_MARKET else []) + ["105", "106", "107"]
+    for m in markets:
+        secid = "%s.%s" % (m, sym)
+        if secid not in out:
+            out.append(secid)
+    return out
+
+
+def _fetch_minutes_em_us(code: str, timeout: float = 4.0) -> MinuteSeries | None:
+    sym = code[2:]
+    headers = dict(HEADERS)
+    headers["Referer"] = "https://quote.eastmoney.com/"
+    fields = ("fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f52,f53,f54,f55,f56,f57,f58"
+              "&iscr=0&ndays=1&ut=fa5fd1943c7b386f172d6893dbfba10b")
+    for secid in _em_us_candidates(code):
+        for host in _EM_TREND_HOSTS:
+            url = "https://%s/api/qt/stock/trends2/get?secid=%s&%s" % (host, secid, fields)
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            data = obj.get("data") if isinstance(obj, dict) else None
+            rows = (data or {}).get("trends") or []
+            if len(rows) < 5:
+                continue
+            points, cum_vols, cum_amts = [], [], []
+            for row in rows:
+                parts = str(row).split(",")
+                if len(parts) < 4:
+                    continue
+                try:
+                    close = float(parts[2])
+                    vol = float(parts[5]) if len(parts) > 5 and parts[5] else 0.0
+                    amt = float(parts[6]) if len(parts) > 6 and parts[6] else 0.0
+                except ValueError:
+                    continue
+                stamp = parts[0].strip()          # "2026-12-02 22:30" (北京时间)
+                points.append((stamp[-5:], close))
+                cum_vols.append(vol)
+                cum_amts.append(amt)
+            if len(points) < 5:
+                continue
+            _EM_US_SECID[code] = secid
+            _US_KLINE_SUFFIX[code] = {v: k for k, v in _EM_US_MARKET.items()}.get(secid.split(".")[0], "OQ")
+            try:
+                prev_close = float((data or {}).get("prePrice") or 0.0)
+            except (TypeError, ValueError):
+                prev_close = 0.0
+            # 东财给的是每分钟量/额, 直接当每分钟量用; 均价 = 累计额/累计量
+            avg_prices, run_v, run_a = [], 0.0, 0.0
+            for i, (close, vol, amt) in enumerate(zip([p[1] for p in points], cum_vols, cum_amts)):
+                run_v += vol
+                run_a += amt
+                vwap = run_a / run_v if run_v > 0 and run_a > 0 else 0.0
+                if vwap > 0 and 0.4 <= vwap / close <= 2.5:
+                    avg_prices.append(vwap)
+                else:
+                    avg_prices.append(sum(p[1] for p in points[:i + 1]) / (i + 1))
+            date = str(rows[-1]).split(",")[0].strip()[:10].replace("-", "")
+            return MinuteSeries(code=code, points=points, prev_close=prev_close, date=date,
+                                volumes=cum_vols, amounts=cum_amts, avg_prices=avg_prices,
+                                session="us")
+    return None
 
 
 # ---------------- K线 ----------------
@@ -1894,3 +2169,56 @@ def session_state(raw_time: str) -> str:
     if 11 * 60 + 30 < minutes < 13 * 60:
         return "午间休市"
     return "已收盘"
+
+
+def _quote_parts(raw_time: str):
+    """'20261202160001' -> (date, hh, mm, ss); 解析失败返回 None。"""
+    digits = "".join(ch for ch in str(raw_time or "") if ch.isdigit())
+    if len(digits) < 12:
+        return None
+    try:
+        return (_dt.date(int(digits[0:4]), int(digits[4:6]), int(digits[6:8])),
+                int(digits[8:10]), int(digits[10:12]), int(digits[12:14] or 0))
+    except ValueError:
+        return None
+
+
+def fmt_quote_time_disp(raw_time: str, code: str = "") -> str:
+    """行情时间按"北京时间"显示: 美股返回的 16:00(美东) 会显示成 05:00。"""
+    if session_of(code) != "us":
+        return fmt_quote_time(raw_time)
+    parts = _quote_parts(raw_time)
+    if not parts:
+        return fmt_quote_time(raw_time)
+    day, hh, mm, ss = parts
+    off = _us_et_offset("", day.strftime("%Y%m%d"))
+    total = (hh * 60 + mm + off * 60) % 1440
+    return "%02d:%02d:%02d" % (total // 60, total % 60, ss)
+
+
+def session_state_any(raw_time: str, code: str = "") -> str:
+    """交易状态(按各市场自己的时段判断, 美股先换算成北京时间)。"""
+    sess = session_of(code)
+    if sess == "a":
+        return session_state(raw_time)
+    parts = _quote_parts(raw_time)
+    if not parts:
+        return ""
+    day, hh, mm, _ss = parts
+    if day.weekday() >= 5:
+        return "休市"
+    minutes = hh * 60 + mm
+    if sess == "us":
+        # 直接用美东时间判断(接口时间就是美东): 09:30–16:00 为盘中
+        if minutes < 9 * 60 + 30:
+            return "未开盘"
+        return "交易中" if minutes <= 16 * 60 else "已收盘"
+    if sess == "hk":
+        if minutes < 9 * 60 + 30:
+            return "未开盘"
+        if minutes <= 12 * 60 or 13 * 60 <= minutes <= 16 * 60:
+            return "交易中"
+        if 12 * 60 < minutes < 13 * 60:
+            return "午间休市"
+        return "已收盘"
+    return session_state(raw_time)

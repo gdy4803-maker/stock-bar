@@ -7,11 +7,33 @@
 **不写代码，双击即用：把行情、板块、标签选股和 AI 研判压缩进一条悬浮条**
 实时行情 · 集合竞价 · 板块成分 · 标签内选股 · AI 研判 · 手工/Alpha158/算法A/DUAL-1 多算法模拟盘 · 三源容灾 · 港美股/ETF
 
-[⬇️ 下载](https://github.com/gdy4803-maker/stock-bar/releases/latest) · [📖 使用帮助](#-快速开始) · [📝 更新日志](CHANGELOG.md) · [🌟 点个 Star](https://github.com/gdy4803-maker/stock-bar)
+[⬇️ 下载 2.2.0](release/StockPick-v2.2.0-win64.zip) · [📖 使用帮助](#-快速开始) · [📝 更新日志](CHANGELOG.md) · [🌟 点个 Star](https://github.com/gdy4803-maker/stock-bar)
 
 *Windows 10/11 · 纯 Python 标准库 · 免安装 · 完全免费*
 
 </div>
+
+---
+
+## 📁 目录结构（先看这里）
+
+根目录只放**程序源码**和**运行时数据**，其他内容已经分到子目录：
+
+| 目录 | 放什么 |
+|---|---|
+| `backtests/` | 历史回测 CSV、Markdown 报告和净值曲线 |
+| `docs/` | 研究/验收报告、Release 文案、目录说明 |
+| `packaging/specs/` | PyInstaller 打包配置 |
+| `scripts/` | 启动脚本、嵌入式工具脚本 |
+| `tests/fixtures/` | 回归测试夹具 |
+| `tools/` | 开发、回归、发布辅助脚本 |
+| `release/` | 对外发布包（当前保留 2.1.5） |
+| `data/alpha158_p1_data/` | Alpha158 训练/回测数据 |
+| `github-repo/` | GitHub 同步镜像 |
+
+更完整的说明见 [`docs/README.md`](docs/README.md)。
+
+> 根目录的 `stock_bar.py`、`sb_*.py`、`alpha158_*.py` 是平铺导入的源码；`config.json`、`alpha158_live.sqlite`、模型和行情文件是程序运行时读取的文件。这两类不要搬进子目录，否则程序会找不到模块或数据。
 
 ---
 
@@ -93,8 +115,10 @@
 
 ### 方式一 · 直接运行（推荐）
 
-1. 前往 [Releases](https://github.com/gdy4803-maker/stock-bar/releases/latest) 下载 `StockPick-vX.X.X-win64.zip`
-2. 解压到任意目录，双击 `股票智能选股悬浮窗V*.exe`
+稳定版使用 **2.2.0**（2.1.5 作为回退保留在 `release/`）：
+
+1. 解压 `release\StockPick-v2.2.0-win64.zip`
+2. 双击 `股票智能选股悬浮窗V2.2.0.exe`
 3. 右键悬浮条 → **管理自选股…**，添加你的股票
 4. 按 `Ctrl + Shift + S` 打开设置，按需调整
 
@@ -106,6 +130,8 @@
 ```bash
 python stock_bar.py
 ```
+
+> 源码与 2.2.0 发布包一致。
 
 自检与版本：
 
