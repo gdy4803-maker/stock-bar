@@ -1305,6 +1305,8 @@ class BaseDialog:
 # ---------------- 设置 ----------------
 class SettingsWindow(BaseDialog):
     key = "settings"
+    # 费率以“万分之”展示的字段；界面值 × 10000 后显示
+    _FEE_WAN = {"stock_rate", "fund_rate", "stamp_rate"}
 
     def __init__(self, app):
         super().__init__(app, "设置", 840, 750)
@@ -1353,9 +1355,10 @@ class SettingsWindow(BaseDialog):
             (0, 0), window=inner, anchor="nw", width=int(800 * self.S))
         inner.bind("<Configure>", lambda e: self._sync_scroll_region())
         self._sb_canvas.bind("<Configure>", self._on_scroll_canvas_resize)
-        # 滚轮
-        self._sb_canvas.bind("<Enter>", self._bind_mousewheel)
-        self._sb_canvas.bind("<Leave>", self._unbind_mousewheel)
+        # 滚轮绑定在窗口级，不绑 Canvas 的 Enter/Leave：
+        # 鼠标移到具体控件上时 Canvas 会触发 Leave，原实现会因此解绑滚轮，
+        # 导致设置页下半部分“看得到、滚不动”。窗口关闭时统一解绑。
+        self.win.bind_all("<MouseWheel>", self._on_mousewheel)
         return inner
 
     def _on_scroll_canvas_resize(self, event):
@@ -1847,6 +1850,7 @@ class SettingsWindow(BaseDialog):
     def _build_shortcuts(self, parent):
         pal = self.pal
         sec = self.section(parent, "快捷键")
+        self._shortcuts_sec = sec
         items = [("悬停", "查看分时与持仓详情"), ("左键", "切换下一只自选"),
                  ("→ / ←", "切换自选"), ("右键", "打开菜单"),
                  ("1 / 2 / 3", "换卡片：个股 / 持仓总览 / 竞价评分"),
