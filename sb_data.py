@@ -25,6 +25,16 @@ EAST_URL = ("https://push2.eastmoney.com/api/qt/ulist.np/get"
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={code}&_var=min_data"
 KLINE_URL = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
              "?param={code},{period},,,{count},qfq")
+# 同一接口的三个入口。web.ifzq 边缘节点会间歇返回 HTTP 501（几分钟自愈），
+# 因此按顺序兜底，并把最近一次成功的域名提到最前，避免每次都先撞坏节点。
+KLINE_HOSTS = (
+    "https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},{period},,,{count},qfq",
+    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
+    "?param={code},{period},,,{count},qfq",
+    KLINE_URL,
+)
+KLINE_HOST_GOOD = ""          # 最近一次成功的 KLINE_HOSTS 成员
+KLINE_LAST_ERROR = ""         # 最近一次取数失败的描述(写日志/失败态用)
 TICK_URL = ("https://stock.gtimg.cn/data/index.php"
             "?appn=detail&action=data&c={code}&p={page}")
 SEARCH_URL = "https://smartbox.gtimg.cn/s3/?q={kw}&t=all"
@@ -1196,46 +1206,87 @@ def _kline_amount(code: str, close: float, volume: float) -> float:
     return float(close) * float(shares)
 
 
+def _kline_hosts() -> list[str]:
+    """K 线域名尝试顺序: 上次成功的排最前, 其余按默认顺序。"""
+    hosts = list(KLINE_HOSTS)
+    if KLINE_HOST_GOOD in hosts:
+        hosts.remove(KLINE_HOST_GOOD)
+        hosts.insert(0, KLINE_HOST_GOOD)
+    return hosts
+
+
+def _host_of(template: str) -> str:
+    try:
+        return template.split("//", 1)[-1].split("/", 1)[0]
+    except (IndexError, AttributeError):
+        return "?"
+
+
 def _fetch_kline_one(code: str, period: str = "day", count: int = 320,
-                     timeout: float = 6.0) -> list[KlineBar]:
-    """单个腾讯代码的 K 线；code 必须与接口返回的 key 完全一致。"""
+                     timeout: float = 6.0, host: str | None = None) -> list[KlineBar]:
+    """单个腾讯代码的 K 线；code 必须与接口返回的 key 完全一致。
+
+    host 为空时按 _kline_hosts() 顺序逐个域名重试，任一成功即记下该域名。
+    全部失败时返回 []，并把原因写进 KLINE_LAST_ERROR 供 UI 显示与日志。
+    """
+    global KLINE_HOST_GOOD, KLINE_LAST_ERROR
     if not code or period not in ("day", "week", "month"):
         return []
-    url = KLINE_URL.format(code=code, period=period, count=max(10, int(count)))
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        text = resp.read().decode("utf-8", errors="replace")
-    start = text.find("{")
-    if start < 0:
-        return []
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(text[start:])
-    except ValueError:
-        return []
-    node = (obj.get("data") or {}).get(code)
-    if not isinstance(node, dict):
-        return []
-    rows = node.get("qfq" + period) or node.get(period) or []
-    bars = []
-    for row in rows:
-        if not isinstance(row, (list, tuple)) or len(row) < 6:
+    templates = [host] if host else _kline_hosts()
+    err = ""
+    for template in templates:
+        url = template.format(code=code, period=period, count=max(10, int(count)))
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                text = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err = "HTTP %s @ %s" % (exc.code, _host_of(template))
+            continue
+        except Exception as exc:                      # noqa: BLE001 网络类异常统一兜底
+            err = "%s @ %s" % (type(exc).__name__, _host_of(template))
+            continue
+        start = text.find("{")
+        if start < 0:
+            err = "响应非 JSON @ %s" % _host_of(template)
             continue
         try:
-            d = str(row[0])
-            o, c, h, l = (float(row[1]), float(row[2]),
-                          float(row[3]), float(row[4]))
-            v = float(row[5])
-            amt = float(row[6]) if len(row) >= 7 and row[6] not in (None, "") else 0.0
-        except (TypeError, ValueError):
+            obj, _ = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            err = "JSON 解析失败 @ %s" % _host_of(template)
             continue
-        if min(o, c, h, l) <= 0:
+        node = (obj.get("data") or {}).get(code)
+        if not isinstance(node, dict):
+            err = "无该代码数据 @ %s" % _host_of(template)
             continue
-        if amt <= 0:
-            amt = _kline_amount(code, c, v)
-        bars.append(KlineBar(date=d, open=o, close=c, high=h, low=l,
-                             volume=v, amount=amt))
-    bars.sort(key=lambda b: b.date)
-    return bars
+        rows = node.get("qfq" + period) or node.get(period) or []
+        bars = []
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                continue
+            try:
+                d = str(row[0])
+                o, c, h, l = (float(row[1]), float(row[2]),
+                              float(row[3]), float(row[4]))
+                v = float(row[5])
+                amt = float(row[6]) if len(row) >= 7 and row[6] not in (None, "") else 0.0
+            except (TypeError, ValueError):
+                continue
+            if min(o, c, h, l) <= 0:
+                continue
+            if amt <= 0:
+                amt = _kline_amount(code, c, v)
+            bars.append(KlineBar(date=d, open=o, close=c, high=h, low=l,
+                                 volume=v, amount=amt))
+        if not bars:
+            err = "空数据 @ %s" % _host_of(template)
+            continue
+        bars.sort(key=lambda b: b.date)
+        KLINE_HOST_GOOD = template
+        KLINE_LAST_ERROR = ""
+        return bars
+    KLINE_LAST_ERROR = "%s,%s %s" % (code, period, err or "取数失败")
+    return []
 
 
 def fetch_kline(code: str, period: str = "day", count: int = 320,

@@ -3895,17 +3895,23 @@ class HoldingsWindow(BaseDialog):
         if side == "sell" and lots > pos.lots:
             self.status.config(text=f"可卖不足: 当前持仓 {pos.lots} 手")
             return
-        # 费用按设置费率自动计算: 股票用股票费率、ETF 用 ETF 费率(含卖出印花税)
-        fee = D.trade_fee(code, side, price, lots, self.app.cfg.get("fees"))
-        trade = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "side": side,
-                 "price": round(price, 4), "lots": lots,
-                 "fee": round(fee, 2), "note": note}
-        self.holdings.setdefault(code, {"trades": []})["trades"].append(trade)
-        self._commit()
+        # 统一入口: 详细窗口买卖也走这里, 两条入口的费率/舍入完全一致
+        trade = self.app.add_holding_trade(code, side, price, lots, note)
+        if not trade:
+            self.status.config(text="写入失败: 价格或数量无效")
+            return
+        self.reload_trades()
         self.status.config(
             text=("已买入 %d 手 @ %s, 费用 %s" if side == "buy"
                   else "已卖出 %d 手 @ %s, 费用 %s") % (lots, D.fmt_price(price, 2),
-                                                        D.fmt_money(fee)))
+                                                        D.fmt_money(trade.get("fee") or 0)))
+
+    def reload_trades(self):
+        """外部(详细窗口)写入成交后重新读账本并刷新表格。"""
+        hold = self.app.cfg.get("holdings") or {}
+        self.holdings = {c: {"trades": list(h.get("trades") or [])}
+                         for c, h in hold.items() if isinstance(h, dict)}
+        self._refresh()
 
     def _sell_all(self):
         if not self.selected:

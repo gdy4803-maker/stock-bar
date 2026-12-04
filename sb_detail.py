@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import datetime as dtm
 import math
 import os
 import queue
@@ -107,6 +108,14 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self._series = None
         self._five_days = []
         self._bars = []
+        self._kline_fail = ""             # 空字符串=加载中; 非空=失败原因
+        self._kline_retry_at = 0.0        # 双击重试的节流时间戳
+        self._bs_cache = None             # (trades 指纹, {bar index: {...}})
+        self._bs_fp = None                # 成交指纹, 用于外部改动后重画
+        self.trade_canvas = None
+        self.trade_stat = None
+        self.order_card = None
+        self._order_side = "buy"
         self._ticks = []
         self._tick_scroll = 0
         self._tick_page = -1
@@ -412,12 +421,15 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self.chart.bind("<ButtonRelease-1>", self._on_chart_release)
         self.chart.bind("<Double-Button-1>", self._on_chart_double)
         self.chart.bind("<MouseWheel>", self._on_wheel)
+        self.chart.bind("<Shift-MouseWheel>", self._on_wheel)
+        self.win.bind("<Escape>", self._on_escape, add="+")
         self.side.bind("<Configure>", lambda e: self._draw_side())
         self.side.bind("<Button-1>", self._on_side_click)
         self.side.bind("<MouseWheel>", self._on_side_wheel)
 
         self._build_control_row()
         self._build_tags_panel()
+        self._build_trade_panel()
         self._build_level_panel()
         self._build_ai_panel()
         self._bind_page_wheel(self.page_inner)
@@ -457,7 +469,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self.ind_seg = Segmented(self.ctrl, INDICATORS, "vol", self._set_sub,
                                  pal, F, scale=S, height=26)
         self.ind_seg.pack(side="left", padx=(int(12 * S), 0))
-        self.hint = tk.Label(self.ctrl, text="图表滚轮缩放 · 拖动平移 · 滚轮下翻 AI",
+        self.hint = tk.Label(self.ctrl, text="滚轮缩放 · Shift+滚轮平移 · 拖动平移 · 滚轮下翻 AI",
                              bg=pal["panel"], fg=pal["faint"], font=F.tiny())
         self.hint.pack(side="left", padx=(int(10 * S), 0))
         self.hint.bind("<MouseWheel>", self._on_page_wheel)
@@ -491,6 +503,452 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self.tags_canvas.bind("<Configure>", lambda e: self._draw_tags())
         self.tags_canvas.bind("<Button-1>", self._on_tag_click)
         self.tags_canvas.bind("<Motion>", self._on_tag_motion)
+
+    # ---------------- 本股交易(持仓设置账本) ----------------
+    def _holdings_trades(self) -> list:
+        getter = getattr(self.app, "holdings_trades", None)
+        if callable(getter):
+            try:
+                return list(getter(self.code) or [])
+            except Exception:
+                return []
+        node = (getattr(self.app, "cfg", {}) or {}).get("holdings", {}).get(self.code)
+        return list(node.get("trades") or []) if isinstance(node, dict) else []
+
+    def _pos_of(self):
+        return D.position_of(self._holdings_trades())[0]
+
+    def _trades_fingerprint(self):
+        trades = self._holdings_trades()
+        if not trades:
+            return (0, "")
+        last = trades[-1] if isinstance(trades[-1], dict) else {}
+        return (len(trades), str(last.get("time") or ""))
+
+    def _build_trade_panel(self):
+        pal, S = self.pal, self.S
+        F = self.fonts
+        self.trade_panel = tk.Frame(
+            self.page_inner, bg=pal["panel_alt"], height=int(196 * S),
+            highlightthickness=1, highlightbackground=pal["border"])
+        self.trade_panel.pack(fill="x", padx=int(12 * S), pady=(int(6 * S), 0))
+        self.trade_panel.pack_propagate(False)
+        head = tk.Frame(self.trade_panel, bg=pal["panel_alt"])
+        head.pack(fill="x", padx=int(14 * S), pady=(int(7 * S), int(1 * S)))
+        tk.Label(head, text="本股交易", bg=pal["panel_alt"], fg=pal["text"],
+                 font=F.ui(0, True)).pack(side="left")
+        self.trade_stat = tk.Label(head, text="暂无持仓", bg=pal["panel_alt"],
+                                   fg=pal["faint"], font=F.tiny(), anchor="w")
+        self.trade_stat.pack(side="left", padx=(int(10 * S), 0))
+        self.trade_flat = CanvasButton(head, "清仓", self._order_flat, pal, F,
+                                       kind="ghost", height=24, scale=S)
+        self.trade_flat.pack(side="right")
+        self.trade_sell = CanvasButton(head, "卖出", lambda: self._open_order("sell"),
+                                       pal, F, kind="sell", height=24, scale=S)
+        self.trade_sell.pack(side="right", padx=(0, int(6 * S)))
+        self.trade_buy = CanvasButton(head, "买入", lambda: self._open_order("buy"),
+                                      pal, F, kind="buy", height=24, scale=S)
+        self.trade_buy.pack(side="right", padx=(0, int(6 * S)))
+        tk.Frame(self.trade_panel, bg=pal["border"], height=1).pack(
+            fill="x", padx=int(14 * S))
+        self.trade_canvas = tk.Canvas(self.trade_panel, bg=pal["panel_alt"],
+                                      highlightthickness=0, bd=0)
+        self.trade_canvas.pack(fill="both", expand=True, padx=int(12 * S),
+                               pady=(int(2 * S), int(4 * S)))
+        self.trade_canvas.bind("<Configure>", lambda e: self._draw_trades())
+
+    def _draw_trades(self):
+        c = getattr(self, "trade_canvas", None)
+        if c is None:
+            return
+        try:
+            if not c.winfo_exists():
+                return
+            c.delete("all")
+        except tk.TclError:
+            return
+        pal, S = self.pal, self.S
+        F = self.fonts
+        w = max(1, c.winfo_width())
+        h = max(1, c.winfo_height())
+        trades = self._holdings_trades()
+        pos, rows = D.position_of(trades)
+        q = self.q
+        dp = max(0, min(4, int(getattr(q, "dp", 2) or 2))) if q else 2
+        price = float(getattr(q, "price", 0) or 0) if q else 0.0
+        self._update_trade_stat(pos, price, dp, bool(trades))
+
+        # 列宽按字体实际像素量出来再累加，避免金额/费用/盈亏叠字
+        ft, fn = F.tiny(), F.num(-1)
+        gap = int(14 * S)
+        c_time = 0
+        c_side = ft.measure("2026-12-04 15:02:04") + gap
+        c_price = c_side + ft.measure("买入") + gap + fn.measure("1,500.00")
+        c_lots = c_price + gap + fn.measure("100")
+        c_amt = c_lots + gap + fn.measure("1,500,000.00")
+        c_fee = c_amt + gap + fn.measure("1,234.56")
+        c_pnl = c_fee + gap + fn.measure("+12,345.67")
+        c_note = c_pnl + gap
+        if c_note > w * 0.66:                     # 窗口太窄时整体等比压缩
+            k = max(0.55, (w * 0.66) / max(1.0, c_note))
+            c_side, c_price, c_lots = c_side * k, c_price * k, c_lots * k
+            c_amt, c_fee, c_pnl, c_note = c_amt * k, c_fee * k, c_pnl * k, c_note * k
+        y = int(2 * S)
+        for x, label, anchor in ((c_time, "成交时间", "nw"), (c_side, "方向", "nw"),
+                                 (c_price, "价格", "ne"), (c_lots, "手数", "ne"),
+                                 (c_amt, "金额", "ne"), (c_fee, "费用", "ne"),
+                                 (c_pnl, "盈亏", "ne"), (c_note, "备注", "nw")):
+            c.create_text(x, y, text=label, anchor=anchor, fill=pal["faint"], font=F.tiny())
+        c.create_line(0, y + int(15 * S), w, y + int(15 * S), fill=pal["border_soft"])
+
+        if not trades:
+            c.create_text(w / 2, y + int(48 * S),
+                          text="还没有成交记录 · 点“买入/卖出”下单后写入持仓设置",
+                          fill=pal["faint"], font=F.tiny())
+            return
+
+        row_h = int(22 * S)
+        top = y + int(19 * S)
+        max_rows = max(1, int((h - top) // row_h))
+        shown = list(range(len(trades)))[-max_rows:]
+        for n, i in enumerate(reversed(shown)):
+            t = trades[i]
+            if not isinstance(t, dict):
+                continue
+            yy = top + n * row_h
+            buy = str(t.get("side")) == "buy"
+            rec = rows[i] if i < len(rows) else {}
+            pnl = rec.get("pnl")
+            amount = float(t.get("price") or 0) * int(t.get("lots") or 0) * 100.0
+            c.create_text(c_time, yy, text=str(t.get("time") or ""), anchor="nw",
+                          fill=pal["faint"], font=F.tiny())
+            c.create_text(c_side, yy, text="买入" if buy else "卖出", anchor="nw",
+                          fill=pal["pos"] if buy else pal["neg"], font=F.tiny())
+            c.create_text(c_price, yy, text=D.fmt_price(float(t.get("price") or 0), dp),
+                          anchor="ne", fill=pal["text"], font=F.num(-1))
+            c.create_text(c_lots, yy, text=str(int(t.get("lots") or 0)), anchor="ne",
+                          fill=pal["text_dim"], font=F.num(-1))
+            c.create_text(c_amt, yy, text=D.fmt_money(amount), anchor="ne",
+                          fill=pal["text_dim"], font=F.num(-1))
+            c.create_text(c_fee, yy, text=D.fmt_money(float(t.get("fee") or 0)),
+                          anchor="ne", fill=pal["muted"], font=F.num(-1))
+            c.create_text(c_pnl, yy,
+                          text=("-" if pnl is None else D.fmt_money_signed(pnl)),
+                          anchor="ne", fill=(pal["muted"] if pnl is None
+                                             else D.change_color(pnl, pal)),
+                          font=F.num(-1))
+            c.create_text(c_note, yy, text=str(t.get("note") or ""), anchor="nw",
+                          fill=pal["faint"], font=F.tiny())
+
+    def _update_trade_stat(self, pos, price, dp, has_trades):
+        if self.trade_stat is None:
+            return
+        pal = self.pal
+        try:
+            if pos.lots > 0 and price > 0 and pos.avg_cost > 0:
+                fv = (price - pos.avg_cost) * pos.lots * 100.0
+                pct = (price / pos.avg_cost - 1.0) * 100.0
+                self.trade_stat.configure(
+                    text="持仓 %d 手 · 成本 %s · 市值 %s · 浮盈 %s（%+.2f%%）" % (
+                        pos.lots, D.fmt_price(pos.avg_cost, dp),
+                        D.fmt_money(price * pos.lots * 100.0),
+                        D.fmt_money_signed(fv), pct),
+                    fg=D.change_color(fv, pal))
+            elif pos.lots > 0:
+                self.trade_stat.configure(
+                    text="持仓 %d 手 · 成本 %s" % (pos.lots, D.fmt_price(pos.avg_cost, dp)),
+                    fg=pal["text_dim"])
+            elif has_trades:
+                self.trade_stat.configure(
+                    text="已清仓 · 已实现 %s" % D.fmt_money_signed(pos.realized),
+                    fg=D.change_color(pos.realized, pal))
+            else:
+                self.trade_stat.configure(text="暂无成交 · 与持仓设置同一本账",
+                                          fg=pal["faint"])
+        except tk.TclError:
+            pass
+
+    # ---------------- 下单卡(浮在图表上) ----------------
+    def _order_flat(self):
+        pos = self._pos_of()
+        if pos.lots <= 0:
+            self._toast("当前无持仓可卖")
+            return
+        self._open_order("sell", lots=pos.lots)
+
+    def _toast(self, msg):
+        """图表底部一闪而过的提示，不弹窗打断。"""
+        try:
+            c = self.chart
+            c.delete("toast")
+            x1, _, x2, y2 = self._plot_rect()
+            cx = (x1 + x2) / 2
+            cy = y2 - int(16 * self.S)
+            tid = c.create_text(cx, cy, text=msg, fill=self.pal["text"],
+                                font=self.fonts.tiny(), tags="toast")
+            bb = c.bbox(tid)
+            if bb:
+                rect = c.create_rectangle(bb[0] - 8, bb[1] - 4, bb[2] + 8, bb[3] + 4,
+                                          fill=self.pal["panel_soft"],
+                                          outline=self.pal["border"], tags="toast")
+                c.tag_lower(rect, tid)
+            c.after(2200, lambda: self._toast_clear())
+        except tk.TclError:
+            pass
+
+    def _toast_clear(self):
+        try:
+            self.chart.delete("toast")
+        except tk.TclError:
+            pass
+
+    def _build_order_card(self):
+        pal, S = self.pal, self.S
+        F = self.fonts
+        card = tk.Frame(self.top, bg=pal["card_bg"], highlightthickness=1,
+                        highlightbackground=pal["border"])
+        self.order_card = card
+        head = tk.Frame(card, bg=pal["card_bg"])
+        head.pack(fill="x", padx=int(12 * S), pady=(int(8 * S), int(2 * S)))
+        self.order_title = tk.Label(head, text="买入", bg=pal["card_bg"],
+                                    fg=pal["text"], font=F.ui(0, True))
+        self.order_title.pack(side="left")
+        self.order_badge = tk.Label(head, text="持仓设置账本", bg=pal["card_bg"],
+                                    fg=pal["faint"], font=F.tiny())
+        self.order_badge.pack(side="left", padx=(int(8 * S), 0))
+        self.order_close = tk.Label(head, text="✕", bg=pal["card_bg"],
+                                    fg=pal["faint"], font=F.ui(0), cursor="hand2")
+        self.order_close.pack(side="right")
+        self.order_close.bind("<Button-1>", lambda e: self._close_order())
+
+        self.order_price_var = tk.StringVar(value="")
+        self.order_lots_var = tk.StringVar(value="1")
+        self.order_lots_var.trace_add("write", lambda *a: self._order_recalc())
+        self.order_price_var.trace_add("write", lambda *a: self._order_recalc())
+
+        row = tk.Frame(card, bg=pal["card_bg"])
+        row.pack(fill="x", padx=int(12 * S), pady=(int(6 * S), 0))
+        tk.Label(row, text="价格", bg=pal["card_bg"], fg=pal["faint"], width=4,
+                 anchor="w", font=F.tiny()).pack(side="left")
+        self._order_step(row, "price", "-", -1)
+        self.order_price = make_entry(row, pal, F, width=12, textvariable=self.order_price_var,
+                                      font_delta=0)
+        self.order_price.pack(side="left", padx=int(3 * S), ipady=int(2 * S))
+        self._order_step(row, "price", "+", 1)
+        self.order_quote = tk.Label(row, text="", bg=pal["card_bg"], fg=pal["faint"],
+                                    font=F.tiny())
+        self.order_quote.pack(side="right")
+
+        quick = tk.Frame(card, bg=pal["card_bg"])
+        quick.pack(fill="x", padx=(int(46 * S), int(12 * S)), pady=(int(3 * S), 0))
+        self.order_quick = quick
+
+        row2 = tk.Frame(card, bg=pal["card_bg"])
+        row2.pack(fill="x", padx=int(12 * S), pady=(int(6 * S), 0))
+        tk.Label(row2, text="数量", bg=pal["card_bg"], fg=pal["faint"], width=4,
+                 anchor="w", font=F.tiny()).pack(side="left")
+        self._order_step(row2, "lots", "-", -1)
+        self.order_lots = make_entry(row2, pal, F, width=12, textvariable=self.order_lots_var,
+                                     font_delta=0)
+        self.order_lots.pack(side="left", padx=int(3 * S), ipady=int(2 * S))
+        self.order_lots_unit = tk.Label(row2, text="手", bg=pal["card_bg"],
+                                        fg=pal["faint"], font=F.tiny())
+        self.order_lots_unit.pack(side="left")
+        self._order_step(row2, "lots", "+", 1)
+        self.order_avail = tk.Label(row2, text="", bg=pal["card_bg"], fg=pal["faint"],
+                                    font=F.tiny())
+        self.order_avail.pack(side="right")
+
+        self.order_sum = tk.Label(card, text="", bg=pal["panel_soft"], fg=pal["text_dim"],
+                                  font=F.tiny(), justify="left", anchor="w",
+                                  padx=int(8 * S), pady=int(6 * S), width=1)
+        self.order_sum.pack(fill="x", padx=int(12 * S), pady=(int(7 * S), 0))
+
+        self.order_go = tk.Button(card, text="买入", command=self._submit_order,
+                                  bg=pal["pos"], fg="#FFFFFF", activebackground=pal["pos"],
+                                  activeforeground="#FFFFFF", relief="flat", bd=0,
+                                  font=F.ui(0, True), cursor="hand2")
+        self.order_go.pack(fill="x", padx=int(12 * S), pady=(int(8 * S), 0),
+                           ipady=int(5 * S))
+        self.order_tip = tk.Label(
+            card, text="与“持仓设置 · 模拟盘”同一本账：不校验现金、不卡 T+1，费用按设置页费率",
+            bg=pal["card_bg"], fg=pal["faint"], font=F.tiny(), justify="left",
+            anchor="w", wraplength=int(330 * S))
+        self.order_tip.pack(fill="x", padx=int(12 * S), pady=(int(5 * S), int(9 * S)))
+
+    def _order_step(self, parent, which, label, delta):
+        pal, S = self.pal, self.S
+        btn = tk.Label(parent, text=label, bg=pal["field"], fg=pal["muted"],
+                       font=self.fonts.ui(0), width=2, cursor="hand2")
+        btn.pack(side="left", padx=(int(4 * S), 0), ipady=int(1 * S))
+        btn.bind("<Button-1>", lambda e: self._order_bump(which, delta))
+
+    def _order_num(self, text, cast=float):
+        """输入框里的数字可能是 '1,513.00' 这种带千分位的写法，统一剥掉再转。"""
+        s = str(text or "").replace(",", "").replace("，", "").replace(" ", "").strip()
+        try:
+            return cast(float(s))
+        except (TypeError, ValueError):
+            return cast(0)
+
+    def _order_bump(self, which, delta):
+        try:
+            if which == "price":
+                cur = self._order_num(self.order_price_var.get())
+                dp = max(0, min(4, int(getattr(self.q, "dp", 2) or 2))) if self.q else 2
+                self.order_price_var.set(D.fmt_price(max(0.001, cur + delta), dp))
+            else:
+                cur = self._order_num(self.order_lots_var.get(), int)
+                self.order_lots_var.set(str(max(1, cur + delta)))
+        except ValueError:
+            pass
+
+    def _order_price_now(self) -> float:
+        q = self.q
+        try:
+            return float(getattr(q, "price", 0) or 0) if q else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _open_order(self, side, lots: int = 1):
+        if not getattr(self, "order_card", None):
+            self._build_order_card()
+        pal, S = self.pal, self.S
+        buy = side == "buy"
+        self._order_side = side
+        q = self.q
+        dp = max(0, min(4, int(getattr(q, "dp", 2) or 2))) if q else 2
+        price = self._order_price_now()
+        name = str(getattr(q, "name", "") or self.code)
+        self.order_title.configure(text="%s · %s" % ("买入" if buy else "卖出", name),
+                                   fg=pal["text"])
+        self.order_badge.configure(text="持仓设置账本",
+                                   fg=pal["pos"] if buy else pal["neg"])
+        self.order_go.configure(text="买入" if buy else "卖出",
+                                bg=pal["pos"] if buy else pal["neg"],
+                                activebackground=pal["pos"] if buy else pal["neg"])
+        self.order_price_var.set(D.fmt_price(price, dp) if price > 0 else "")
+        pos = self._pos_of()
+        self.order_lots_var.set(str(max(1, int(lots))))
+        self.order_avail.configure(
+            text=("可卖 %d 手" % pos.lots) if not buy else "整手 100 股")
+        bid = float(getattr(q, "bid1", 0) or 0) if q else 0.0
+        ask = float(getattr(q, "ask1", 0) or 0) if q else 0.0
+        # 买一/卖一在下面三个快捷键里已经给了，这里不再重复(否则价格行右侧被裁)
+        self.order_quote.configure(text="")
+        for child in list(self.order_quick.winfo_children()):
+            child.destroy()
+        opts = []
+        if bid > 0:
+            opts.append(("买一 " + D.fmt_price(bid, dp), bid))
+        if price > 0:
+            opts.append(("现价 " + D.fmt_price(price, dp), price))
+        if ask > 0:
+            opts.append(("卖一 " + D.fmt_price(ask, dp), ask))
+        for label, val in opts:
+            lab = tk.Label(self.order_quick, text=label, bg=pal["field"], fg=pal["text_dim"],
+                           font=self.fonts.tiny(), padx=int(5 * self.S), cursor="hand2")
+            lab.pack(side="left", padx=(0, int(4 * self.S)))
+            lab.bind("<Button-1>", lambda e, v=val: self.order_price_var.set(
+                D.fmt_price(v, dp)))
+        if not buy and pos.lots > 1:
+            lab = tk.Label(self.order_quick, text="全部 %d 手" % pos.lots,
+                           bg=pal["field"], fg=pal["warn"], font=self.fonts.tiny(),
+                           padx=int(5 * self.S), cursor="hand2")
+            lab.pack(side="left", padx=(0, int(4 * self.S)))
+            lab.bind("<Button-1>", lambda e, n=pos.lots: self.order_lots_var.set(str(n)))
+        self._order_recalc()
+        self.order_card.place(relx=0.5, rely=0.5, anchor="center",
+                              width=int(372 * S))
+        # 布局没算完就 place 会按 1px 高去挤内容(金额行被按钮压住)，等布局出来再定高
+        self.order_card.update_idletasks()
+        try:
+            self.order_card.place_configure(height=self.order_card.winfo_reqheight())
+        except tk.TclError:
+            pass
+        self.order_card.lift()
+        try:
+            self.order_price.focus_set()
+            self.order_price.select_range(0, "end")
+        except tk.TclError:
+            pass
+
+    def _close_order(self):
+        card = getattr(self, "order_card", None)
+        if card is not None:
+            try:
+                card.place_forget()
+            except tk.TclError:
+                pass
+
+    def _on_escape(self, _event=None):
+        card = getattr(self, "order_card", None)
+        try:
+            if card is not None and card.winfo_ismapped():
+                self._close_order()
+                return "break"
+        except tk.TclError:
+            pass
+        return None
+
+    def _order_recalc(self):
+        if not getattr(self, "order_card", None) or not self.order_card.winfo_exists():
+            return
+        pal = self.pal
+        side = getattr(self, "_order_side", "buy")
+        q = self.q
+        dp = max(0, min(4, int(getattr(q, "dp", 2) or 2))) if q else 2
+        try:
+            price = self._order_num(self.order_price_var.get())
+        except ValueError:
+            price = 0.0
+        try:
+            lots = self._order_num(self.order_lots_var.get(), int)
+        except ValueError:
+            lots = 0
+        amount = price * lots * 100.0
+        fee = D.trade_fee(self.code, side, price, lots, self.app.cfg.get("fees")) if (
+            price > 0 and lots > 0) else 0.0
+        total = amount + fee if side == "buy" else amount - fee
+        self.order_sum.configure(
+            text="金额       %s\n费用       %s\n%s   %s" % (
+                D.fmt_money(amount), D.fmt_money(fee),
+                "合计扣款" if side == "buy" else "合计到账", D.fmt_money(total)),
+            fg=pal["text_dim"])
+
+    def _submit_order(self):
+        side = getattr(self, "_order_side", "buy")
+        q = self.q
+        dp = max(0, min(4, int(getattr(q, "dp", 2) or 2))) if q else 2
+        try:
+            price = self._order_num(self.order_price_var.get())
+            lots = self._order_num(self.order_lots_var.get(), int)
+        except ValueError:
+            self._toast("价格或数量格式不正确")
+            return
+        if price <= 0 or lots <= 0:
+            self._toast("价格与数量必须大于 0")
+            return
+        pos = self._pos_of()
+        if side == "sell" and lots > pos.lots:
+            self._toast("可卖不足：当前持仓 %d 手" % pos.lots)
+            return
+        add = getattr(self.app, "add_holding_trade", None)
+        if not callable(add):
+            self._toast("账本不可用，无法下单")
+            return
+        trade = add(self.code, side, price, lots, "详细窗口")
+        if not trade:
+            self._toast("写入失败：价格或数量无效")
+            return
+        self._bs_cache = None
+        self._bs_fp = self._trades_fingerprint()
+        self._close_order()
+        self._draw_trades()
+        if self.mode in ("day", "week", "month"):
+            self._draw_all()
+        self._toast("已%s %d 手 @ %s，已同步持仓设置与 K 线标记" % (
+            "买入" if side == "buy" else "卖出", lots, D.fmt_price(price, dp)))
 
     def _build_level_panel(self):
         pal, S = self.pal, self.S
@@ -1999,6 +2457,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
             self._series = None
             self._five_days = []
             self._bars = []
+            self._kline_fail = ""
+            self._bs_cache = None
             self._ticks = []
             self._tick_scroll = 0
             self._tick_page = -1
@@ -2012,6 +2472,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
             self._price_line = None
             self.mode = "minute"
             self.sub = "vol"
+            self._bs_fp = None
+            self._close_order()
             try:
                 self.period_seg.set("minute")
                 self.ind_seg.set("vol")
@@ -2044,6 +2506,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
             pass
         self._draw_all()
         self._draw_left()
+        self._bs_fp = self._trades_fingerprint()
+        self._draw_trades()
 
     def _request_minute(self):
         self.app.request_minutes(self.code, self._on_minutes)
@@ -2058,6 +2522,9 @@ class StockDetailWindow(sb_ui.BaseDialog):
 
     def _set_mode(self, mode):
         self.mode = mode
+        seg = getattr(self, "period_seg", None)
+        if seg is not None and getattr(seg, "value", None) != mode:
+            seg.set(mode)                      # 程序切视图时同步高亮, 否则会停在"分时"
         self._cursor = None
         self._cursor_lock = False
         self._price_line = None
@@ -2069,6 +2536,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
             self._build_five()
         else:
             self._bars = []
+            self._kline_fail = ""
             self._load_kline(mode)
         self._draw_all()
 
@@ -2092,13 +2560,72 @@ class StockDetailWindow(sb_ui.BaseDialog):
         code = self.code
 
         def work():
+            err = ""
             try:
                 bars = D.fetch_kline(code, period, 320)
-            except Exception:
-                bars = []
-            self._async_q.put(("kline", gen, period, bars))
+                if not bars:
+                    err = D.KLINE_LAST_ERROR or "取数失败"
+            except Exception as exc:                  # noqa: BLE001
+                bars, err = [], "%s: %s" % (type(exc).__name__, exc)
+            if not bars:
+                self._log_kline_fail(code, period, err)
+            self._async_q.put(("kline", gen, period, bars, err))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _log_kline_fail(self, code, period, err):
+        """取数失败写一行日志，便于事后排查是哪个域名/接口挂了。"""
+        fn = getattr(self.app, "_log", None)
+        if callable(fn):
+            try:
+                fn("K线取数失败 %s %s %s" % (code, period, err))
+            except Exception:
+                pass
+
+    def _aggregate_bars(self, daily, period):
+        """日线聚合成周线/月线: 开=首根开, 收=末根收, 高/低取极值, 量额累加。"""
+        if period == "day" or not daily:
+            return list(daily)
+        out = []
+        key_prev = None
+        cur = None
+        for b in daily:
+            d = str(b.date)[:10]
+            try:
+                dt = dtm.date.fromisoformat(d)
+            except ValueError:
+                continue
+            if period == "week":
+                iso = dt.isocalendar()
+                key = (iso[0], iso[1])
+            else:
+                key = (dt.year, dt.month)
+            if key != key_prev:
+                if cur is not None:
+                    out.append(cur)
+                cur = D.KlineBar(date=d, open=b.open, close=b.close, high=b.high,
+                                 low=b.low, volume=b.volume, amount=b.amount)
+                key_prev = key
+            else:
+                cur.date = d
+                cur.close = b.close
+                cur.high = max(cur.high, b.high)
+                cur.low = min(cur.low, b.low)
+                cur.volume += b.volume
+                cur.amount += b.amount
+        if cur is not None:
+            out.append(cur)
+        return out
+
+    def _local_kline(self, period):
+        """网络失败时用本地 Alpha158 日线兜底, 周/月由日线聚合。"""
+        try:
+            daily = self._daily_bars_from_db(self.code, 320)
+        except Exception:
+            daily = []
+        if not daily:
+            return []
+        return self._aggregate_bars(daily, period)
 
     def _start_tick_init(self):
         gen = self._gen
@@ -2121,12 +2648,21 @@ class StockDetailWindow(sb_ui.BaseDialog):
                 msg = self._async_q.get_nowait()
                 kind = msg[0]
                 if kind == "kline":
-                    _, gen, period, bars = msg
+                    _, gen, period, bars, err = msg
                     if gen == self._gen and period == self.mode:
                         had_bars = bool(self._bars)
                         self._bars = bars or []
+                        self._kline_fail = "" if self._bars else (err or "取数失败")
+                        if not self._bars:
+                            local = self._local_kline(period)
+                            if local:
+                                self._bars = local
+                                self._kline_fail = "网络取数失败，已用本地日线兜底"
+                                self._log_kline_fail(self.code, period,
+                                                     "已用本地日线兜底")
                         if not had_bars:
                             self._view = None
+                        self._bs_cache = None
                         self._draw_all()
                 elif kind == "tick_init":
                     _, gen, code, page, ticks = msg
@@ -2300,6 +2836,21 @@ class StockDetailWindow(sb_ui.BaseDialog):
             self._draw_side()
             self._draw_left()
             self._draw_levels()
+            # 账本被别处改过(持仓设置删单等)时，表格与 K 线 B/S 跟着变
+            fp = self._trades_fingerprint()
+            if fp != self._bs_fp:
+                self._bs_fp = fp
+                self._bs_cache = None
+                self._draw_trades()
+                if self.mode in ("day", "week", "month"):
+                    self._draw_all()
+            else:
+                # 行情变了只刷持仓概览(浮盈/市值)，不重建表格
+                q = self.q
+                dp = max(0, min(4, int(getattr(q, "dp", 2) or 2))) if q else 2
+                price = float(getattr(q, "price", 0) or 0) if q else 0.0
+                trades = self._holdings_trades()
+                self._update_trade_stat(D.position_of(trades)[0], price, dp, bool(trades))
         try:
             self._after_ids.append(self.win.after(2000, self._timer_quote))
         except tk.TclError:
@@ -2909,8 +3460,15 @@ class StockDetailWindow(sb_ui.BaseDialog):
                                outline=pal["border_soft"], width=1)
         bars = self._bars
         if not bars:
-            c.create_text((x1 + x2) / 2, (y1 + y2) / 2, text="K线加载中…",
-                          fill=pal["faint"], font=F.label())
+            fail = self._kline_fail
+            c.create_text((x1 + x2) / 2, (y1 + y2) / 2 - int(9 * S),
+                          text=("K线获取失败，双击重试（60 秒自动重试）" if fail
+                                else "K线加载中…"),
+                          fill=pal["warn"] if fail else pal["faint"],
+                          font=F.label())
+            if fail:
+                c.create_text((x1 + x2) / 2, (y1 + y2) / 2 + int(12 * S),
+                              text=fail[:90], fill=pal["faint"], font=F.tiny())
             self._plot = {"kind": "kline", "empty": True}
             return
         n = len(bars)
@@ -2959,6 +3517,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
         last_i = int(end) - 1
         last_label_i = int(start) + step_labels * ((last_i - int(start)) // step_labels)
         for i in range(int(start), int(end), step_labels):
+            if last_i - i < 2 and i != int(start):   # 贴近最新一根时让位给右端标签
+                continue
             xx = px(i)
             c.create_line(xx, y1, xx, y2, fill=pal["border_soft"], dash=(2, 3))
             anchor = "nw" if i == int(start) else "n"
@@ -2986,6 +3546,10 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self._chart_legend(c, x1 + int(7 * S), y1 + int(5 * S),
                            [("MA5", pal["warn"]), ("MA10", pal["accent"]), ("MA20", pal["muted"])])
 
+        # 买卖点(持仓设置成交) —— 画在蜡烛之后、量柱之前，保证不被量柱覆盖
+        by_bar = self._bs_by_bar(bars)
+        self._draw_bs_marks(c, by_bar, i0, i1, px, py, bars, span, S, pal, F, y1, y2)
+
         # 量柱
         maxv = max([b.volume for b in vis] or [1.0]) or 1.0
         vh = vol_r[3] - vol_r[1]
@@ -3009,8 +3573,125 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self._plot = {"kind": "kline", "empty": False, "x1": x1, "x2": x2,
                       "y1": y1, "y2": y2, "start": start, "end": end,
                       "hi": hi, "lo": lo, "total": n, "bars": bars,
+                      "bs": by_bar,
                       "cross_bottom": (ind_r[3] if ind_r else vol_r[3]),
                       "px": px, "py": py, "i0": i0, "i1": i1}
+
+    def _bs_by_bar(self, bars):
+        """把持仓设置的成交按日期归到 K 线: 同日多笔合并计数。
+
+        日线精确命中；非交易日/周线/月线归到"日期 >= 成交日"的第一根，
+        都没有则归最后一根（盘中当日成交落在正在形成的那根上）。
+        """
+        trades = self._holdings_trades()
+        if not trades or not bars:
+            return {}
+        fp = (self.code, len(bars), bars[0].date, bars[-1].date,
+              len(trades), str((trades[-1] or {}).get("time") or ""))
+        if self._bs_cache and self._bs_cache[0] == fp:
+            return self._bs_cache[1]
+        dates = [str(b.date)[:10] for b in bars]
+        out = {}
+        for t in trades:
+            if not isinstance(t, dict):
+                continue
+            d = str(t.get("time") or "")[:10]
+            if len(d) != 10:
+                continue
+            idx = None
+            lo_i, hi_i = 0, len(dates) - 1
+            while lo_i <= hi_i:                       # 二分找第一个 >= d 的日期
+                mid = (lo_i + hi_i) // 2
+                if dates[mid] < d:
+                    lo_i = mid + 1
+                else:
+                    idx = mid
+                    hi_i = mid - 1
+            if idx is None:
+                idx = len(dates) - 1
+            side = "b" if str(t.get("side")) == "buy" else "s"
+            node = out.setdefault(idx, {"b": 0, "s": 0, "list": []})
+            node[side] += 1
+            node["list"].append(t)
+        self._bs_cache = (fp, out)
+        return out
+
+    def _draw_bs_marks(self, c, by_bar, i0, i1, px, py, bars, span, S, pal, F,
+                       ytop=None, ybot=None):
+        if not by_bar:
+            return
+        gap = (px(min(i1, len(bars)) - 1) - px(i0)) / max(1, (min(i1, len(bars)) - 1 - i0))
+        compact = gap < int(11 * S)          # 太密时只留三角，避免字母糊成一片
+        size = max(2.5, 3.2 * S)
+
+        def mark(i, y_hi, y_lo, above, color, text, solid=False):
+            """above=True 画在最高价上方, False 画在最低价下方；一侧放不下就翻到另一侧。"""
+            x = px(i)
+            pad = 6.5 * S
+
+            def geom(up):
+                if up:
+                    return (y_hi - 2 * S - 2 * size, y_hi - 2 * S, y_hi - 2 * S - 9 * S)
+                return (y_lo + 2 * S + 2 * size, y_lo + 2 * S, y_lo + 2 * S + 9 * S)
+
+            apex, base, ty = geom(above)
+            if ytop is not None and ybot is not None:
+                top_need = ty - pad
+                bot_need = ty + pad
+                if top_need < ytop or bot_need > ybot:
+                    # 当前这一侧顶到边了，换另一侧试
+                    apex, base, ty = geom(not above)
+                    above = not above
+                    if ty - pad < ytop or ty + pad > ybot:
+                        ty = max(ytop + pad, min(ybot - pad, ty))
+                        d = ty - base
+                        base = ty
+                        apex = apex + (d if above else -d)
+            c.create_polygon(x, apex, x - size, base, x + size, base,
+                             fill=color, outline="")
+            if compact:                       # 拥挤时不画底框，只留字母，省横向空间
+                bump = 11 * S if (idx[0] % 2) else 0
+                idx[0] += 1
+                c.create_text(x, ty + (-bump if above else bump), text=text,
+                              fill=color, font=F.tiny())
+                return
+            tw = max(F.tiny().measure(text), 8) + 5 * S
+            if solid:                          # 做 T 用实心徽标，和 B/S 的空心框区分开
+                c.create_rectangle(x - tw / 2, ty - pad, x + tw / 2, ty + pad,
+                                   fill=color, outline=color, width=1)
+                c.create_text(x, ty, text=text, fill=pal["panel"], font=F.tiny())
+            else:
+                c.create_rectangle(x - tw / 2, ty - pad, x + tw / 2, ty + pad,
+                                   fill=pal["panel"], outline=color, width=1)
+                c.create_text(x, ty, text=text, fill=color, font=F.tiny())
+
+        idx = [0]
+        last_b = last_s = None
+        for i in range(max(0, i0), min(len(bars), i1)):
+            node = by_bar.get(i)
+            if not node:
+                continue
+            b = bars[i]
+            nb, ns = int(node["b"]), int(node["s"])
+            # 同一根既买又卖 = 做 T，只画一个 T，剩余单边仍画 B/S
+            rounds = min(nb, ns)
+            if rounds:
+                extra = 12 * S if (last_s is not None and px(i) - last_s < int(13 * S)) else 0
+                mark(i, py(b.high) - extra, py(b.low), True, pal["warn"],
+                     "T%d" % rounds if rounds > 1 else "T", solid=True)
+                last_s = px(i)
+                nb -= rounds
+                ns -= rounds
+            if nb:
+                extra = 12 * S if (last_b is not None and px(i) - last_b < int(13 * S)) else 0
+                mark(i, py(b.high), py(b.low) + extra, False, pal["pos"],
+                     "B%d" % nb if nb > 1 else "B")
+                last_b = px(i)
+            if ns:
+                extra = 12 * S if (last_s is not None and px(i) - last_s < int(13 * S)) else 0
+                mark(i, py(b.high) - extra, py(b.low), True, pal["neg"],
+                     "S%d" % ns if ns > 1 else "S")
+                last_s = px(i)
 
     def _ma(self, bars, n):
         out = []
@@ -3154,6 +3835,15 @@ class StockDetailWindow(sb_ui.BaseDialog):
                 self._draw_cross(event.x, event.y)
 
     def _on_chart_double(self, _event):
+        # 失败态下双击=立即重试取数; 正常态双击=回到最新一屏
+        if self._kline_fail and self.mode in ("day", "week", "month"):
+            now = time.time()
+            if now - self._kline_retry_at >= 1.5:
+                self._kline_retry_at = now
+                self._kline_fail = ""
+                self._draw_all()
+                self._load_kline(self.mode)
+            return "break"
         self._view = None
         self._cursor_lock = False
         self._cursor = None
@@ -3166,6 +3856,17 @@ class StockDetailWindow(sb_ui.BaseDialog):
         total = self._plot.get("total") or 1
         start, end = self._view or (0, total)
         span = end - start
+        # Shift+滚轮 = 左右平移(视野 10%); 普通滚轮 = 以鼠标为锚点缩放
+        if int(getattr(event, "state", 0)) & 0x0001:
+            step = span * 0.1 * (1 if event.delta < 0 else -1)
+            ns = start + step
+            ns = max(0.0, min(float(total) - span, ns))
+            if abs(ns - start) < 1e-9:
+                return "break"
+            self._view = (ns, ns + span)
+            self._cursor = (event.x, event.y)
+            self._draw_all()
+            return "break"
         factor = 1 / 1.18 if event.delta > 0 else 1.18
         min_span = 15.0 if self._plot["kind"] == "kline" else 30.0
         new_span = max(min_span, min(float(total), span * factor))
@@ -3236,6 +3937,20 @@ class StockDetailWindow(sb_ui.BaseDialog):
             info = "%s  开 %s  高 %s  低 %s  收 %s  涨 %.2f%%  量 %s" % (
                 b.date, D.fmt_price(b.open, 2), D.fmt_price(b.high, 2),
                 D.fmt_price(b.low, 2), D.fmt_price(b.close, 2), pct, _fmt_lots(b.volume))
+            node = (p.get("bs") or {}).get(idx)
+            if node:
+                detail = []
+                for t in node["list"][:3]:
+                    detail.append("%s%d手@%s" % (
+                        "买" if str(t.get("side")) == "buy" else "卖",
+                        int(t.get("lots") or 0),
+                        D.fmt_price(float(t.get("price") or 0), 2)))
+                info += "   成交 " + " / ".join(detail)
+                if len(node["list"]) > 3:
+                    info += " 等%d笔" % len(node["list"])
+                rounds = min(int(node.get("b") or 0), int(node.get("s") or 0))
+                if rounds:
+                    info += "（做T %d 组）" % rounds
         if not info:
             return
         tw = F.tiny().measure(info) + int(16 * S)

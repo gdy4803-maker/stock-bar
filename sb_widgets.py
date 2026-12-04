@@ -66,6 +66,12 @@ class CanvasButton(tk.Canvas):
         if kind == "danger":
             fill = pal["pos_soft"] if state == "normal" else mix(pal["pos_soft"], pal["pos"], 0.16)
             return fill, "", pal["pos"]
+        if kind == "buy":
+            fill = pal["pos_soft"] if state == "normal" else mix(pal["pos_soft"], pal["pos"], 0.16)
+            return fill, pal["pos"] if state != "normal" else "", pal["pos"]
+        if kind == "sell":
+            fill = pal["neg_soft"] if state == "normal" else mix(pal["neg_soft"], pal["neg"], 0.16)
+            return fill, pal["neg"] if state != "normal" else "", pal["neg"]
         if kind == "quiet":
             fill = pal["panel"] if state == "normal" else pal["hover"]
             return fill, "", pal["muted"] if state == "normal" else pal["text"]

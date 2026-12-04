@@ -54,7 +54,7 @@ from sb_widgets import MenuPopup
 
 APP_NAME = "股票智能选股悬浮窗"
 APP_NAME_EN = "StockPick"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 REPO_URL = "https://github.com/gdy4803-maker/stock-bar"
 
 if getattr(sys, "frozen", False):
@@ -2149,6 +2149,57 @@ class StockBar:
         self._render_bar(force=True)
         if self._card and self._card.visible:
             self._card.refresh()
+
+    def holdings_trades(self, code: str) -> list:
+        """某只股票的持仓设置成交记录(只读副本)。"""
+        node = (self.cfg.get("holdings") or {}).get(code)
+        if isinstance(node, dict):
+            trades = node.get("trades")
+            if isinstance(trades, list):
+                return trades
+        return []
+
+    def add_holding_trade(self, code: str, side: str, price: float, lots: int,
+                          note: str = "") -> dict | None:
+        """写入一条持仓设置成交(详细窗口与持仓设置共用)，返回该条记录。
+
+        口径与持仓设置完全一致: 费用按设置页费率估算、不做资金校验、不卡 T+1。
+        """
+        code = str(code or "")
+        side = "sell" if str(side).lower() == "sell" else "buy"
+        try:
+            price = float(price)
+            lots = int(lots)
+        except (TypeError, ValueError):
+            return None
+        if not code or price <= 0 or lots <= 0:
+            return None
+        fee = D.trade_fee(code, side, price, lots, self.cfg.get("fees"))
+        trade = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "side": side,
+                 "price": round(price, 4), "lots": lots,
+                 "fee": round(fee, 2), "note": str(note or "")[:40]}
+        hold = self.cfg.get("holdings")
+        if not isinstance(hold, dict):
+            hold = {}
+            self.cfg["holdings"] = hold
+        node = hold.get(code)
+        if not isinstance(node, dict) or not isinstance(node.get("trades"), list):
+            node = {"trades": []}
+            hold[code] = node
+        node["trades"].append(trade)
+        self.save_config()
+        self.refresh_pnl()
+        win = self._dialogs.get("holdings")
+        reload_fn = getattr(win, "reload_trades", None) if win is not None else None
+        if callable(reload_fn):
+            try:
+                reload_fn()
+            except Exception:
+                pass
+        self._log("持仓设置 %s %s %d手 @ %s 费%.2f%s" % (
+            "买入" if side == "buy" else "卖出", code, lots,
+            D.fmt_price(price, 2), fee, (" " + trade["note"]) if trade["note"] else ""))
+        return trade
 
     def reset_appearance(self):
         keep = {k: self.cfg.get(k) for k in ("stocks", "holdings", "window_pos")}
