@@ -7,7 +7,7 @@
 **不写代码，双击即用：把行情、板块、标签选股和 AI 研判压缩进一条悬浮条**
 实时行情 · 集合竞价 · 板块成分 · 标签内选股 · AI 研判 · 手工/Alpha158/算法A/DUAL-1 多算法模拟盘 · 三源容灾 · 港美股/ETF
 
-[⬇️ 下载 2.2.0](release/StockPick-v2.2.0-win64.zip) · [📖 使用帮助](#-快速开始) · [📝 更新日志](CHANGELOG.md) · [🌟 点个 Star](https://github.com/gdy4803-maker/stock-bar)
+[⬇️ 下载 2.2.0](https://github.com/gdy4803-maker/stock-bar/releases/download/v2.2.0/StockPick-v2.2.0-win64.zip) · [📖 使用帮助](#-快速开始) · [📝 更新日志](CHANGELOG.md) · [🌟 点个 Star](https://github.com/gdy4803-maker/stock-bar)
 
 *Windows 10/11 · 纯 Python 标准库 · 免安装 · 完全免费*
 
