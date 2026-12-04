@@ -208,18 +208,20 @@ python stock_bar.py --version
 </details>
 
 <details>
-<summary><b>源码目录结构（点开）</b></summary>
+<summary><b>仓库结构（点开）</b></summary>
 
-| 目录 | 放什么 |
+| 路径 | 说明 |
 |---|---|
-| `backtests/` | 历史回测 CSV、报告与净值曲线 |
-| `docs/` | 研究/验收报告、Release 文案 |
-| `packaging/specs/` | PyInstaller 打包配置 |
-| `scripts/` `tools/` | 启动脚本、回归与发布辅助脚本 |
-| `tests/fixtures/` | 回归测试夹具 |
-| `data/alpha158_p1_data/` | Alpha158 训练/回测数据 |
+| 根目录 `stock_bar.py` `sb_*.py` `alpha158_*.py` | 全部源码，**平铺导入**（互相 import，不要挪进子目录） |
+| `config.example.json` | 配置示例，复制为 `config.json` 后按需修改 |
+| `启动股票智能选股悬浮窗.bat` | 源码运行的启动脚本 |
+| `股票智能选股悬浮窗.spec` | PyInstaller 打包配置 |
+| `assets/` | 内嵌资源源图（logo 等） |
+| `docs/` | 发布文案（release-notes） |
+| `screenshots/` | README 截图 |
+| `LICENSE` `README.md` `CHANGELOG.md` | 协议与文档 |
 
-> 根目录 `stock_bar.py`、`sb_*.py`、`alpha158_*.py` 是平铺导入的源码，`config.json`、`alpha158_live.sqlite` 等是运行时文件，**这两类别搬进子目录**，否则程序找不到模块或数据。
+> 运行时生成的 `config.json`、`auction_data/`、`paper_sessions/`、`alpha158_live.sqlite` 等**不在仓库内**，随程序目录产生，各自保管、不上传。
 
 </details>
 
@@ -261,10 +263,9 @@ python stock_bar.py --version
 <details>
 <summary><b>打包与发布（点开）</b></summary>
 
-- `packaging/specs/` 下按版本放 PyInstaller spec，`pyinstaller --distpath ... --workpath ...`
+- 用仓库根目录的 `股票智能选股悬浮窗.spec` 打包：`pyinstaller --noconfirm --clean 股票智能选股悬浮窗.spec`
 - 完整包 = `_internal` + 主程序 + `assets` + `alpha158_engine` + 数据快照 + README/CHANGELOG + `SHA256SUMS.txt`
 - lite 包只含 `_internal` + 主程序，首次运行自行拉数据
-- 发布流程脚本在 `tools/`（组包、SHA256、GitHub Release 上传）
 
 </details>
 
