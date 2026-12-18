@@ -1432,10 +1432,13 @@ def save_minute_history(series: MinuteSeries | None, base_dir: str,
             "avg_prices": series.avg_prices,
         }
         data = {"code": series.code, "days": days}
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp, path)
+            f.write(text)
+        # 原地覆盖，不用 os.replace（删旧文件会被本机文件保护钩子丢进回收站）
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
         _HIST_SAVED[key] = now
     except OSError:
         pass

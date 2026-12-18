@@ -18,17 +18,20 @@ import math
 import os
 import shutil
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 import sb_data as D
 import sb_paper
 import sb_dual
+import sb_spec as SP
 from sb_ui import BaseDialog
 from sb_widgets import CanvasButton, setup_ttk
 from sb_theme import set_topmost
 
 SESSION_DIR = "paper_sessions"
+_REFRESH_SAVE_TS = {}          # 会话 id -> 上次因刷新落盘的时间戳（刷新落盘限频 15 秒）
 INDEX_FILE = "paper_sessions.json"
 PICKS_FILE = "alpha158_picks_latest.json"
 
@@ -53,6 +56,17 @@ DEFAULT_SESSIONS = (
      "pool": ["sh510300", "sh510500", "sz159915", "sz159949",
               "sh512100", "sh588000", "sh518880", "sh511010", "sh511260"],
      "pool_mode": "fixed", "source": "legacy_dual"},
+    # 规格策略：每日打分前 10 等权、5 个交易日轮动，MA20 门控 + 年内 -8% 熔断。
+    # vol_target 默认关：3 万本金档 vol target 会把单笔压到 3000×0.30≈900 元，A 股一手都买不进；
+    # 本金 ≥10 万后再把 vol_target 置 True（此时单笔 ≈3000 元，8% 目标波动才生效）。
+    # min_price：低价股过滤，开盘价低于 2 元不买。
+    {"id": "spec158", "name": "Alpha158 十只等权", "algo": "spec158",
+     "init_cash": 30000.0, "max_positions": 10, "sizing_mode": "fixed",
+     "per_trade_amount": 3000.0, "per_trade_pct": 10.0, "max_single_pct": 50.0,
+     "stop_pct": 7.0, "hold_days": 5, "slippage_bps": 0.0,
+     "commission_rate": 0.0000791, "min_commission": 5.0, "stamp_duty": 0.0005,
+     "vol_target": False, "min_price": 2.0,
+     "pool": [], "pool_mode": "auto", "source": "spec158"},
 )
 
 
@@ -113,6 +127,7 @@ class PaperSession:
         c["commission_rate"] = max(0.0, _f(c.get("commission_rate"), 0.00025))
         c["min_commission"] = max(0.0, _f(c.get("min_commission"), 5.0))
         c["stamp_duty"] = max(0.0, _f(c.get("stamp_duty"), 0.001))
+        c["min_price"] = max(0.0, _f(c.get("min_price"), 2.0 if c["id"] == "spec158" else 0.0))
         c["pool"] = [str(x) for x in (c.get("pool") or []) if str(x)]
         c["source"] = str(c.get("source") or "")
         return c
@@ -135,7 +150,11 @@ class PaperSession:
             with open(self.path, encoding="utf-8-sig") as f:
                 raw = json.load(f)
         except Exception:
-            return base
+            try:
+                with open(self.path + ".tmp", encoding="utf-8-sig") as f:
+                    raw = json.load(f)        # 正式文件写残时回退到 .tmp 兜底
+            except Exception:
+                return base
         if not isinstance(raw, dict):
             return base
         base.update({k: raw.get(k, base[k]) for k in base})
@@ -170,10 +189,15 @@ class PaperSession:
             self.state["config"] = self.cfg
             self.state["updated_at"] = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             os.makedirs(self.dir, exist_ok=True)
+            text = json.dumps(self.state, ensure_ascii=False, indent=2)
             tmp = self.path + ".tmp"
+            # 先落一份 .tmp 兜底，再原地覆盖正式文件。
+            # 不用 os.replace：它会删掉旧文件，本机的文件保护钩子会把被删文件丢进回收站
+            # （refresh 每 1.5 秒存一次 → 每秒 2 个 alpha158.json/spec158.json 刷爆回收站）。
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.path)
+                f.write(text)
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write(text)
 
     # ---------------- 账本 ----------------
     def total_equity(self):
@@ -352,6 +376,175 @@ class PaperSession:
                     self.sell(code, price, date, "持有满 %d 日" % hold)
 
 
+class SpecSession(PaperSession):
+    """Alpha158 十只等权（规格策略）：开盘成交、5 个交易日持有、门控/波动率/熔断。
+
+    与其它会话的差别：
+      1. 买入、卖出都按当日开盘价（行情缺开盘价时回退最新价）
+      2. 持满 cfg["hold_days"] 个**交易日**后，下一个交易日开盘卖出（不是自然日）
+      3. 每日首次开盘执行时先判门控（等权指数 > MA20）与年内熔断（≤ -8% 停开新仓）；
+       数据库没跟上上一个交易日时一律不开仓（避免拿旧数据算出门控）
+    4. 目标波动系数 w = min(1, 8% / 60 日等权指数年化波动) 仅当 cfg["vol_target"]=True 才乘；
+       3 万本金档默认关（w=1），否则单笔 ≈900 元连一手都买不进
+    5. 单笔预算 = 本金/10；总资产翻倍后改按 总资产/10（保本金，用利润跑）
+    6. 信号必须是上一交易日的（信号日 != 上一交易日 → 不交易）
+    7. 低价股过滤：开盘价 < cfg["min_price"]（默认 2 元）不买，记入拒单
+    """
+
+    def _blank(self):
+        base = super()._blank()
+        base["spec"] = {"trip_year": "", "trip_hit": False,
+                        "year_start": float(self.cfg["init_cash"]),
+                        "last_open_date": "", "gate": None, "w": 1.0, "note": "",
+                        "data_date": ""}
+        return base
+
+    def _load(self):
+        st = super()._load()
+        sp = st.get("spec")
+        if not isinstance(sp, dict):
+            sp = {}
+        sp.setdefault("trip_year", "")
+        sp.setdefault("trip_hit", False)
+        sp.setdefault("year_start", float(self.cfg["init_cash"]))
+        sp.setdefault("last_open_date", "")
+        sp.setdefault("gate", None)
+        sp.setdefault("w", 1.0)
+        sp.setdefault("note", "")
+        sp.setdefault("data_date", "")
+        st["spec"] = sp
+        # 旧版每次界面刷新都往 equity 追加一条，同一天会堆出上千条重复净值；
+        # 按日期去重（同一天保留最后一条），净值曲线/最大回撤才不会被拉平
+        dedup = {}
+        for e in st.get("equity") or []:
+            if isinstance(e, dict) and e.get("date"):
+                dedup[str(e.get("date"))] = e
+        st["equity"] = [dedup[k] for k in sorted(dedup)]
+        return st
+
+    # ---------- 工具 ----------
+    @staticmethod
+    def _open_px(q):
+        if q is None:
+            return 0.0
+        px = _f(getattr(q, "open", 0.0), 0.0)
+        if px <= 0:
+            px = _f(getattr(q, "price", 0.0), 0.0)
+        return px
+
+    def check_exits(self, quotes, date=None):
+        """盘中只做止损；满持仓天数的卖出在次日开盘执行（见 execute_open）。"""
+        date = str(date or _today())
+        for code, p in list(self.state["positions"].items()):
+            q = quotes.get(code) if quotes else None
+            price = _f(getattr(q, "price", 0.0), 0.0) if q is not None else 0.0
+            stop = _f(p.get("stop"), 0.0)
+            if price > 0 and stop > 0 and price <= stop:
+                self.sell(code, price, date, "跌破止损 %.2f" % stop, quote=q)
+
+    def _sync_trip(self, date):
+        sp = self.state["spec"]
+        year = str(date)[:4]
+        eq = self.total_equity()
+        if sp.get("trip_year") != year:
+            sp["trip_year"] = year
+            sp["year_start"] = _f(eq, self.cfg["init_cash"])
+            sp["trip_hit"] = False
+        start = _f(sp.get("year_start"), self.cfg["init_cash"])
+        if not sp.get("trip_hit") and start > 0 and eq <= start * (1.0 - 0.08):
+            sp["trip_hit"] = True
+            sp["note"] = "年内回撤触发熔断（%s），本年停开新仓" % year
+        return sp
+
+    def execute_open(self, quotes, date=None, picks=None, signal_date=""):
+        """每个交易日开盘执行一次：先卖后买。返回 (卖出数, 买入数, 说明)。"""
+        date = str(date or _today())
+        quotes = quotes or {}
+        self.roll_day(date)
+        self.mark(quotes)
+
+        # 1) 卖出：持满交易日按开盘价，止损在 check_exits 处理
+        sold = 0
+        hold_td = max(1, _i(self.cfg.get("hold_days"), 5))
+        for code, p in list(self.state["positions"].items()):
+            q = quotes.get(code)
+            if q is None:
+                continue
+            held = SP.trading_days(self.base_dir, str(p.get("buy_date") or ""), date)
+            if held < hold_td:
+                continue
+            px = self._open_px(q)
+            if px <= 0:
+                continue
+            if self.sell(code, px, date, "持有满 %d 个交易日" % hold_td, quote=q):
+                sold += 1
+
+        # 2) 风控状态：门控关 / 熔断 / 数据过期时仓位系数直接归零，只卖不买
+        sp = self._sync_trip(date)
+        dates, level = SP.ew_series(self.base_dir)
+        fresh, db_date, expect = SP.data_fresh(self.base_dir, date)
+        # 数据不新鲜时门控不认：拿旧日期算出来的「开/关」都不能用来开仓
+        gate = SP.gate_on(level) if (level is not None and fresh) else False
+        # vol target 只在配置打开时才乘；3 万本金档固定 w=1（见 DEFAULT_SESSIONS 注释）
+        w = SP.vol_scale(level) if (self.cfg.get("vol_target") and level is not None) else 1.0
+        if sp.get("trip_hit") or not gate:
+            w = 0.0
+        sp["gate"] = bool(gate)
+        sp["w"] = round(float(w), 3)
+        sp["data_date"] = db_date or ""
+        sp["last_open_date"] = date
+        self.save()
+
+        if not self.state.get("running"):
+            return sold, 0, "会话未启动"
+        if not fresh:
+            sp["note"] = "数据过期（库内最新 %s，应为 %s），禁止开仓" % (
+                db_date or "--", expect or "--")
+            self.save()
+            return sold, 0, sp["note"]
+        if sp.get("trip_hit"):
+            return sold, 0, "年内熔断生效（w=0），只卖不买"
+        if not gate:
+            return sold, 0, "等权指数跌破 MA20，门控关闭（w=0），只卖不买"
+        if signal_date and self.state.get("last_signal_date") == signal_date:
+            return sold, 0, "信号 %s 已执行过" % signal_date
+        if signal_date and signal_date != expect:
+            sp["note"] = "信号日 %s 不是上一交易日 %s，信号已过期，不交易" % (signal_date, expect)
+            self.save()
+            return sold, 0, sp["note"]
+
+        # 3) 买入：按分数顺序，跳涨停/停牌，直到持仓满
+        codes = [str(c) for c in (picks or []) if c]
+        if not codes:
+            return sold, 0, "无候选股"
+        eq = self.total_equity()
+        budget = SP.slot_budget(eq, self.cfg["init_cash"], _i(self.cfg["max_positions"], 10)) * w
+        min_px = _f(self.cfg.get("min_price"), 0.0)
+        bought = 0
+        for code in codes:
+            if len(self.state["positions"]) >= _i(self.cfg["max_positions"], 10):
+                break
+            q = quotes.get(code)
+            if q is None:
+                continue
+            px = self._open_px(q)
+            if px <= 0:
+                continue
+            if min_px > 0 and px < min_px:
+                self._reject(code, px, "低价股过滤", "开盘价 %.2f < %.2f" % (px, min_px))
+                continue
+            name = str(getattr(q, "name", code) or code)
+            if self.buy(code, name, px, date=date, budget=budget,
+                        reason="规格策略 %s" % (signal_date or date), quote=q):
+                bought += 1
+        sp["last_open_date"] = date
+        if signal_date:
+            self.state["last_signal_date"] = signal_date
+        sp["note"] = "门控开 · w=%.2f · 本次买 %d 卖 %d" % (w, bought, sold)
+        self.save()
+        return sold, bought, sp["note"]
+
+
 class EngineSession:
     """把原有 PaperEngine / DualEngine 包成独立 session。
 
@@ -454,10 +647,22 @@ class MultiPaper:
                     cfg["pool"] = list(base["pool"])
                     cfg["pool_mode"] = "fixed"
                 self.sessions[base["id"]] = EngineSession(self.app, self.base_dir, cfg)
+            elif base["id"] == "spec158":
+                self.sessions[base["id"]] = SpecSession(self.base_dir, self._with_fees(cfg))
             else:
                 self.sessions[base["id"]] = PaperSession(self.base_dir, cfg)
         self.save_index()
         self._backup_legacy()
+
+    def _with_fees(self, cfg):
+        """规格会话的成本跟随设置页手续费（股票佣金/起收/印花税）。"""
+        out = dict(cfg)
+        fees = (getattr(self.app, "cfg", {}) or {}).get("fees") or {}
+        if isinstance(fees, dict) and fees:
+            out["commission_rate"] = max(0.0, _f(fees.get("stock_rate"), out["commission_rate"]))
+            out["min_commission"] = max(0.0, _f(fees.get("stock_min"), out["min_commission"]))
+            out["stamp_duty"] = max(0.0, _f(fees.get("stamp_rate"), out["stamp_duty"]))
+        return out
 
     def _backup_legacy(self):
         """旧根账本只做一次只读备份，不删除、不再写入。"""
@@ -564,6 +769,17 @@ class MultiPaper:
                         data = json.load(f)
                     for p in (data.get("picks") or []):
                         add((p or {}).get("code"))
+                if s.cfg.get("id") == "spec158":
+                    for fname in ("spec_picks_latest.json", PICKS_FILE):
+                        try:
+                            with open(os.path.join(self.base_dir, fname), encoding="utf-8") as f:
+                                data = json.load(f)
+                        except Exception:
+                            continue
+                        rows = data.get("top") or data.get("picks") or []
+                        for p in rows[:40]:
+                            add((p or {}).get("code"))
+                        break
                 for c in (s.state.get("positions") or {}):
                     add(c)
             except Exception:
@@ -584,6 +800,46 @@ class MultiPaper:
             self._auto_alpha(quotes)
         except Exception:
             pass
+        try:
+            self._auto_spec(quotes)
+        except Exception:
+            pass
+
+    def _spec_picks(self):
+        """十只等权候选：只读年度冻结模型产出的 spec_picks_latest.json（top 40）。
+
+        不能退回 alpha158_picks_latest.json —— 那是另一个模型 + 低波 5 的产物，
+        混进来等于把没验证过的选股规则当成规格策略。
+        """
+        path = os.path.join(self.base_dir, "spec_picks_latest.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return "", []
+        sig = str(data.get("signal_date") or "")
+        rows = data.get("top") or data.get("picks") or []
+        codes = [str((p or {}).get("code") or "") for p in rows][:40]
+        codes = [c for c in codes if c]
+        if not codes:
+            return "", []
+        return sig, codes
+
+    def _auto_spec(self, quotes):
+        """交易日 9:30 后首次行情到达时，执行一次十只等权会话（先卖后买）。"""
+        s = self.get("spec158")
+        if not s or not s.state.get("running") or not _market_open():
+            return
+        today = _today()
+        if (s.state.get("spec") or {}).get("last_open_date") == today:
+            return
+        try:
+            sig, codes = self._spec_picks()
+        except Exception:
+            return
+        # 过期信号（sig != 上一交易日）/ 数据过期都在 execute_open 里统一拦截：
+        # 先卖后买 —— 到期持仓照常在开盘卖出，只是不开新仓
+        s.execute_open(quotes, date=today, picks=codes, signal_date=sig)
 
     def _auto_alpha(self, quotes):
         """交易日 9:30 后首次行情到达时，自动执行一次当日 Alpha158 信号。"""
@@ -673,7 +929,7 @@ class MultiPaperWindow(BaseDialog):
         self.tab_btns = {}
         self._tick_job = None
         super().__init__(app, "多算法模拟盘 · 独立账本", 1160, 760, min_size=(960, 600))
-        self.header("多算法模拟盘", "Alpha158 / 算法 A / DUAL-1 · 各自现金、持仓、股票池，互不共用")
+        self.header("多算法模拟盘", "Alpha158 / 算法 A / DUAL-1 / 十只等权 · 各自现金、持仓、股票池，互不共用")
         self._build()
         self.refresh()
         self._apply_topmost()
@@ -815,7 +1071,7 @@ class MultiPaperWindow(BaseDialog):
         self.vars = {}
         for key, label in (("per_trade_amount", "单笔金额"), ("per_trade_pct", "单笔%"),
                            ("max_positions", "最大持仓"), ("stop_pct", "止损%"),
-                           ("hold_days", "持有日")):
+                           ("hold_days", "持有日"), ("min_price", "最低价")):
             box = tk.Frame(cfg, bg=pal["panel_alt"])
             box.pack(side="left", padx=(0, 10))
             tk.Label(box, text=label, bg=pal["panel_alt"], fg=pal["muted"],
@@ -887,9 +1143,18 @@ class MultiPaperWindow(BaseDialog):
             eq = s.total_equity()
             # Alpha158 通用账本自己记净值；A/DUAL 由原引擎记，避免重复写
             if not hasattr(s, "engine"):
-                s.state["equity"].append({"date": _today(), "equity": round(eq, 2)})
-                s.state["equity"] = s.state["equity"][-2000:]
-                s.save()
+                eqs = s.state["equity"]
+                today = _today()
+                row = {"date": today, "equity": round(eq, 2)}
+                if eqs and str(eqs[-1].get("date")) == today:
+                    eqs[-1] = row          # 同一天只保留最新一条，不再每次刷新都追加
+                else:
+                    eqs.append(row)
+                    s.state["equity"] = eqs[-2000:]
+                now_ts = time.time()
+                if now_ts - _REFRESH_SAVE_TS.get(s.id, 0.0) >= 15.0:
+                    _REFRESH_SAVE_TS[s.id] = now_ts
+                    s.save()
         if keep not in ids:
             keep = "alpha158" if "alpha158" in ids else (ids[0] if ids else "")
         self.current_id = keep
@@ -1069,9 +1334,20 @@ class MultiPaperWindow(BaseDialog):
             return
         pal = self.pal
         st = self._stats(s)
-        self.var_title.set("%s · %s · 持仓 %d/%d · 成交 %d · 拒单 %d" % (
+        title = "%s · %s · 持仓 %d/%d · 成交 %d · 拒单 %d" % (
             s.cfg["name"], "运行中" if st["running"] else "已暂停",
-            st["position_count"], st["max_positions"], st["trade_count"], st["reject_count"]))
+            st["position_count"], st["max_positions"], st["trade_count"], st["reject_count"])
+        if s.id == "spec158":
+            sp = s.state.get("spec") or {}
+            if sp.get("gate") is None:
+                title += " · 门控未判定（下次开盘执行）"
+            else:
+                gate_open = bool(sp.get("gate"))
+                w_show = 0.0 if (not gate_open or sp.get("trip_hit")) else _f(sp.get("w"), 1.0)
+                title += " · 门控%s w=%.2f%s" % (
+                    "开" if gate_open else "关", w_show,
+                    " · 本年熔断" if sp.get("trip_hit") else "")
+        self.var_title.set(title)
         self.status.configure(fg=pal["accent"] if st["running"] else pal["muted"])
         self._set_stat("total", D.fmt_money(st["equity"]))
         self._set_stat("cash", D.fmt_money(st["cash"]))
@@ -1244,10 +1520,20 @@ class MultiPaperWindow(BaseDialog):
 
     def _execute(self):
         s = self._selected()
-        if not s or s.id != "alpha158":
+        if not s:
+            return
+        quotes = getattr(self.app, "quotes", {})
+        if s.id == "spec158":
+            sig, codes = self.engine._spec_picks()
+            sold, bought, msg = s.execute_open(quotes, date=_today(), picks=codes, signal_date=sig)
+            self.refresh()
+            messagebox.showinfo("十只等权信号", "%s\n卖出 %d 只，买入 %d 只" % (msg, sold, bought),
+                                parent=self.win)
+            return
+        if s.id != "alpha158":
             messagebox.showinfo("仅 Alpha158", "先选择 Alpha158 会话。", parent=self.win)
             return
-        n, msg = self.engine.execute_alpha158(getattr(self.app, "quotes", {}))
+        n, msg = self.engine.execute_alpha158(quotes)
         self.refresh()
         messagebox.showinfo("Alpha158 信号", msg, parent=self.win)
 

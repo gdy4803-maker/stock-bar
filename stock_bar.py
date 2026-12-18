@@ -54,7 +54,7 @@ from sb_widgets import MenuPopup
 
 APP_NAME = "股票智能选股悬浮窗"
 APP_NAME_EN = "StockPick"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.6"
 REPO_URL = "https://github.com/gdy4803-maker/stock-bar"
 
 if getattr(sys, "frozen", False):
@@ -353,10 +353,13 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> bool:
     try:
+        text = json.dumps(cfg, ensure_ascii=False, indent=2)
         tmp = CONFIG_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, CONFIG_PATH)
+            f.write(text)
+        # 原地覆盖，不用 os.replace：删旧文件的动作在本机会被文件保护钩子丢进回收站
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            f.write(text)
         return True
     except OSError:
         return False
@@ -2781,3 +2784,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+

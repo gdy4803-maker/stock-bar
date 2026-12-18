@@ -17,6 +17,8 @@ import time
 DB_FILE = "alpha158_live.sqlite"
 MODELS_FILE = "alpha158_models.pkl"
 PICKS_FILE = "alpha158_picks_latest.json"
+SPEC_MODELS_FILE = "alpha158_models_spec.pkl"
+SPEC_PICKS_FILE = "spec_picks_latest.json"
 LOG_FILE = "alpha158_job.log"
 ENGINE_PY = "alpha158_engine.py"
 ENGINE_EXE = "alpha158_engine.exe"
@@ -233,7 +235,10 @@ class Alpha158Job:
                 raise RuntimeError("picks 信号日 %s 与数据库日期 %s 不一致" % (signal_date, today))
             universe = int(picks.get("universe") or 0)
             picks_count = len(picks.get("picks") or [])
+            spec_count = self._run_spec_select(engine, db)
             msg = "已更新到 %s，股票池 %d，入选 %d 只" % (signal_date, universe, picks_count)
+            if spec_count:
+                msg += "；十只等权候选 %d 只" % spec_count
             self._finish("success", True, msg, started, today,
                          signal_date=signal_date, universe=universe,
                          picks_count=picks_count, today_count=today_count,
@@ -242,6 +247,27 @@ class Alpha158Job:
             self._finish("error", False, "任务超时：%s" % exc, started, today)
         except Exception as exc:
             self._finish("error", False, str(exc), started, today)
+
+    def _run_spec_select(self, engine: list[str], db: str) -> int:
+        """用年度冻结模型再选一次，给「十只等权」会话准备 40 个候选；失败不影响主任务。"""
+        models = os.path.join(self.base_dir, SPEC_MODELS_FILE)
+        if not os.path.exists(models):
+            self._log("跳过十只等权选股：缺少 %s" % SPEC_MODELS_FILE)
+            return 0
+        try:
+            proc = self._run(engine + ["select", "--db", db, "--models", models,
+                                       "--top", "40", "--lowvol", "5",
+                                       "--out", os.path.join(self.base_dir, SPEC_PICKS_FILE)],
+                             timeout=600)
+            if proc.returncode != 0:
+                self._log("十只等权选股失败：%s" % ((proc.stdout or "")[-300:]))
+                return 0
+            with open(os.path.join(self.base_dir, SPEC_PICKS_FILE), encoding="utf-8") as f:
+                data = json.load(f)
+            return len(data.get("top") or [])
+        except Exception as exc:
+            self._log("十只等权选股异常：%r" % (exc,))
+            return 0
 
     def _run(self, cmd: list[str], timeout: int):
         env = os.environ.copy()

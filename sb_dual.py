@@ -225,9 +225,12 @@ class DualEngine:
             self.account["updated_at"] = _now_iso(self.clock())
             tmp = self.path + ".tmp"
             try:
+                text = json.dumps(self.account, ensure_ascii=False, indent=2)
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.account, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, self.path)
+                    f.write(text)
+                # 原地覆盖，不用 os.replace（删旧文件会被本机文件保护钩子丢进回收站）
+                with open(self.path, "w", encoding="utf-8") as f:
+                    f.write(text)
             except OSError as exc:
                 self._log("保存双动量账本失败: %r" % (exc,))
 

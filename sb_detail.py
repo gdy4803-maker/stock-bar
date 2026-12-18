@@ -128,6 +128,10 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self._view = None                 # (start, end), 单位: 分时点/K线根
         self._cursor = None               # (x, y) 图表坐标
         self._cursor_lock = False
+        self._cross_info = None           # 十字光标对应的历史数据(回填顶部信息行)
+        self._cross_key = None            # 上次回填的定位键，避免重复重绘头部
+        self._cross_note = ""             # 锁定时的 B/S 成交明细(底部单行)
+        self._side_width_off = False      # 窄窗口自动收起盘口
         self._price_line = None
         self._drag = None
         self._plot = {}
@@ -421,7 +425,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self.chart.bind("<ButtonRelease-1>", self._on_chart_release)
         self.chart.bind("<Double-Button-1>", self._on_chart_double)
         self.chart.bind("<MouseWheel>", self._on_wheel)
-        self.chart.bind("<Shift-MouseWheel>", self._on_wheel)
+        self.chart.bind("<Button-3>", self._on_chart_right)
         self.win.bind("<Escape>", self._on_escape, add="+")
         self.side.bind("<Configure>", lambda e: self._draw_side())
         self.side.bind("<Button-1>", self._on_side_click)
@@ -469,7 +473,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self.ind_seg = Segmented(self.ctrl, INDICATORS, "vol", self._set_sub,
                                  pal, F, scale=S, height=26)
         self.ind_seg.pack(side="left", padx=(int(12 * S), 0))
-        self.hint = tk.Label(self.ctrl, text="滚轮缩放 · Shift+滚轮平移 · 拖动平移 · 滚轮下翻 AI",
+        self.hint = tk.Label(self.ctrl, text="Ctrl+滚轮缩放 · Shift+滚轮平移 · 拖动平移 · 左键固定 / 右键取消",
                              bg=pal["panel"], fg=pal["faint"], font=F.tiny())
         self.hint.pack(side="left", padx=(int(10 * S), 0))
         self.hint.bind("<MouseWheel>", self._on_page_wheel)
@@ -1306,6 +1310,12 @@ class StockDetailWindow(sb_ui.BaseDialog):
         except tk.TclError:
             pass
         self._sync_page()
+        # 窗口变窄时先让盘口让位，再把左栏夹回可用上限（否则 K 线被压到 460px）
+        try:
+            self._auto_fit_side()
+            self._set_left_width(self._left_width)
+        except tk.TclError:
+            pass
 
     def _on_page_wheel(self, event):
         """中立区域滚轮: 整页上下滚动，不改变图表缩放/逐笔翻页/左栏列表。"""
@@ -1387,11 +1397,26 @@ class StockDetailWindow(sb_ui.BaseDialog):
     def _left_limits(self):
         total = max(1, self.split.winfo_width())
         side_w = int(236 * self.S) if self._side_visible else 0
-        # 右侧至少保留约 500px 图表区 + 盘口 + 分隔线
-        max_w = total - side_w - int(500 * self.S) - int(12 * self.S)
+        # 右侧至少保留 MIN_CHART 的 K 线可用宽度：左轴价格 ~70px + 绘图区 + 右边界
+        # 宽度不足时先压左栏，再压到下限（不能反过来：以前窗口再窄也保 180，K 线只剩 460）
+        gap = int(51 * self.S) if side_w else 0
+        max_w = total - side_w - gap - int(620 * self.S) - int(5 * self.S)
         max_w = min(max_w, int(360 * self.S))
         min_w = int(180 * self.S)
-        return max(min_w, max_w), min_w
+        min_w = max(int(150 * self.S), min(min_w, max_w))
+        return max_w, min_w
+
+    def _auto_fit_side(self):
+        """窄窗口自动收起盘口，把 236px 让给 K 线；回宽后按原状态恢复。"""
+        total = max(1, self.split.winfo_width())
+        want_off = total < int(950 * self.S)
+        if want_off == self._side_width_off:
+            return
+        self._side_width_off = want_off
+        if want_off:
+            self._set_side_visible(False)
+        else:
+            self._set_side_visible(not bool(self.q and self.q.is_index))
 
     def _set_left_width(self, width):
         max_w, min_w = self._left_limits()
@@ -2417,6 +2442,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
             pass
 
     def _set_side_visible(self, show: bool):
+        if show and self._side_width_off:
+            show = False        # 窄窗口强制收起，行情刷新不能把它弹回来
         if show == self._side_visible and self.side.winfo_ismapped() == show:
             return
         self._side_visible = show
@@ -2949,7 +2976,10 @@ class StockDetailWindow(sb_ui.BaseDialog):
         cw = max(110, (w - x0 - pad) / 4.0)
         overseas = q.code[:2] in ("us", "hk")
         stats = []
-        if q.is_index:
+        if self._cross_info:
+            # 十字光标定位到某根 K 线/某个分时点：8 格回填该点数据，日期与涨跌高亮
+            stats = list(self._cross_info)
+        elif q.is_index:
             if q.code[:2] in ("us", "hk"):
                 vol_txt = D.fmt_quote_volume(q.code, q.volume)
                 amt_txt = D.fmt_quote_amount(q.code, q.amount)
@@ -2968,12 +2998,16 @@ class StockDetailWindow(sb_ui.BaseDialog):
                      ("成交额", D.fmt_quote_amount(q.code, q.amount)),
                      ("换手", "-" if overseas else ("%.2f%%" % q.turnover if q.turnover else "-")),
                      ("量比", "-" if overseas else ("%.2f" % q.volume_ratio if q.volume_ratio else "-"))]
-        for i, (k, v) in enumerate(stats):
+        for i, item in enumerate(stats):
+            k, v = item[0], item[1]
+            hl = item[2] if len(item) > 2 else None
             x = x0 + (i % 4) * cw
             y = int(16 * S) + (i // 4) * int(32 * S)
-            c.create_text(x, y, text=k, anchor="nw", fill=pal["muted"], font=F.tiny())
+            c.create_text(x, y, text=k, anchor="nw",
+                          fill=pal["muted"] if not hl else hl,
+                          font=F.tiny() if not hl else F.ui(-3, True))
             c.create_text(x, y + int(15 * S), text=v, anchor="nw",
-                          fill=pal["text_dim"], font=F.num(-2, False))
+                          fill=pal["text_dim"] if not hl else hl, font=F.num(-2, False))
 
     # ---------------- 侧栏 ----------------
     def _draw_side(self):
@@ -3042,7 +3076,7 @@ class StockDetailWindow(sb_ui.BaseDialog):
                                       anchor="e", fill=pal["text_dim"], font=F.num(-3, False))
                         y += int(20 * S)
             c.create_text(pad, min(h - int(52 * S), y + int(14 * S)),
-                          text="指数无五档盘口与逐笔明细。\n分时、K线支持滚轮缩放、拖动平移、双击复位。",
+                          text="指数无五档盘口与逐笔明细。\n分时、K线支持 Ctrl+滚轮缩放、Shift+滚轮平移、拖动平移、双击复位。",
                           anchor="nw", fill=pal["faint"], font=F.tiny(),
                           width=max(100, w - 2 * pad))
             return
@@ -3498,7 +3532,10 @@ class StockDetailWindow(sb_ui.BaseDialog):
         lo -= pad_v
 
         def px(i):
-            return x1 + (i - start) / span * (x2 - x1)
+            # 第 i 根柱占 [i, i+1) 格，柱心放格子中间。
+            # 以前柱心放在格子左边界，柱体正好跨在日期刻度线上，
+            # 十字光标落在同一根柱的左/右半边会取到不同日期（左右差一根）。
+            return x1 + (i - start + 0.5) / span * (x2 - x1)
 
         def py(v):
             return y2 - (v - lo) / (hi - lo) * (y2 - y1)
@@ -3514,16 +3551,16 @@ class StockDetailWindow(sb_ui.BaseDialog):
         c.create_text(x1 - int(4 * S), y2 - int(7 * S), text=D.fmt_price(lo, 2),
                       anchor="e", fill=pal["muted"], font=F.tiny())
         step_labels = max(1, int(span / 6))
+        si = int(start) + (1 if start - int(start) > 1e-9 else 0)
         last_i = int(end) - 1
-        last_label_i = int(start) + step_labels * ((last_i - int(start)) // step_labels)
-        for i in range(int(start), int(end), step_labels):
-            if last_i - i < 2 and i != int(start):   # 贴近最新一根时让位给右端标签
+        last_label_i = si + step_labels * ((last_i - si) // step_labels)
+        for i in range(si, int(end), step_labels):
+            if last_i - i < 2 and i != si:   # 贴近最新一根时让位给右端标签
                 continue
             xx = px(i)
             c.create_line(xx, y1, xx, y2, fill=pal["border_soft"], dash=(2, 3))
-            anchor = "nw" if i == int(start) else "n"
             c.create_text(xx, y2 + int(6 * S), text=self._kline_label(bars[i].date),
-                          anchor=anchor, fill=pal["faint"], font=F.tiny())
+                          anchor="n", fill=pal["faint"], font=F.tiny())
         if 0 <= last_i < len(bars) and last_i - last_label_i >= 2:
             c.create_text(px(last_i), y2 + int(6 * S), text=self._kline_label(bars[last_i].date),
                           anchor="ne", fill=pal["faint"], font=F.tiny())
@@ -3531,7 +3568,10 @@ class StockDetailWindow(sb_ui.BaseDialog):
         for i in range(i0, i1):
             b = bars[i]
             xx = px(i)
-            col = pal["pos"] if b.close >= b.open else pal["neg"]
+            # 颜色按“收盘 vs 昨收”（与国内软件一致）；首根没有前值时退回实体方向
+            prev = bars[i - 1].close if i > 0 else 0.0
+            up = (b.close >= prev) if prev > 0 else (b.close >= b.open)
+            col = pal["pos"] if up else pal["neg"]
             c.create_line(xx, py(b.high), xx, py(b.low), fill=col, width=1)
             c.create_rectangle(xx - body_w / 2, py(max(b.open, b.close)),
                                xx + body_w / 2, py(min(b.open, b.close)),
@@ -3558,7 +3598,9 @@ class StockDetailWindow(sb_ui.BaseDialog):
             b = bars[i]
             xx = px(i)
             bh = max(1.0, b.volume / maxv * (vh - 4 * S))
-            col = pal["pos"] if b.close >= b.open else pal["neg"]
+            prev = bars[i - 1].close if i > 0 else 0.0
+            up = (b.close >= prev) if prev > 0 else (b.close >= b.open)
+            col = pal["pos"] if up else pal["neg"]
             c.create_rectangle(xx - bw / 2, vol_r[3] - bh, xx + bw / 2, vol_r[3],
                                fill=col, outline="")
         c.create_text(vol_r[0] + int(3 * S), vol_r[1] + int(2 * S), text="成交量",
@@ -3799,6 +3841,18 @@ class StockDetailWindow(sb_ui.BaseDialog):
         if not self._cursor_lock:
             self._cursor = None
             self.chart.delete("cross")
+            self._clear_cross_info()
+
+    def _on_chart_right(self, _event=None):
+        """右键取消锁定：十字光标回到跟随鼠标。"""
+        self._cursor_lock = False
+        self._cursor = None
+        try:
+            self.chart.delete("cross")
+        except tk.TclError:
+            pass
+        self._clear_cross_info()
+        return "break"
 
     def _on_chart_press(self, event):
         if self._inner_plot(event.x, event.y):
@@ -3811,6 +3865,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
             dx = event.x - self._drag[0]
             if abs(dx) > 3:
                 self._drag[2] = True
+                if self._cursor_lock:
+                    self._on_chart_right()      # 视野变了，锁定点不再对应原位置
                 start, end = self._drag[1]
                 span = end - start
                 total = self._plot.get("total") or 1
@@ -3825,14 +3881,10 @@ class StockDetailWindow(sb_ui.BaseDialog):
         dragged = self._drag[2]
         self._drag = None
         if not dragged:
-            if self._cursor_lock:
-                self._cursor_lock = False
-                self._cursor = None
-                self.chart.delete("cross")
-            else:
-                self._cursor_lock = True
-                self._cursor = (event.x, event.y)
-                self._draw_cross(event.x, event.y)
+            # 左键单击 = 固定十字光标（不切换）；取消固定用右键
+            self._cursor_lock = True
+            self._cursor = (event.x, event.y)
+            self._draw_cross(event.x, event.y)
 
     def _on_chart_double(self, _event):
         # 失败态下双击=立即重试取数; 正常态双击=回到最新一屏
@@ -3848,16 +3900,21 @@ class StockDetailWindow(sb_ui.BaseDialog):
         self._cursor_lock = False
         self._cursor = None
         self._draw_all()
+        self._clear_cross_info()
         return "break"
 
     def _on_wheel(self, event):
         if not self._plot or self._plot.get("empty"):
-            return "break"
+            return self._on_page_wheel(event)
+        state = int(getattr(event, "state", 0) or 0)
+        # 无修饰键 = 整页上下滚动（和页面其它区域一致，避免误缩放）
+        if not state & (0x0001 | 0x0004):
+            return self._on_page_wheel(event)
         total = self._plot.get("total") or 1
         start, end = self._view or (0, total)
         span = end - start
-        # Shift+滚轮 = 左右平移(视野 10%); 普通滚轮 = 以鼠标为锚点缩放
-        if int(getattr(event, "state", 0)) & 0x0001:
+        # Shift+滚轮 = 左右平移(视野 10%); Ctrl+滚轮 = 以鼠标为锚点缩放
+        if state & 0x0001:
             step = span * 0.1 * (1 if event.delta < 0 else -1)
             ns = start + step
             ns = max(0.0, min(float(total) - span, ns))
@@ -3865,6 +3922,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
                 return "break"
             self._view = (ns, ns + span)
             self._cursor = (event.x, event.y)
+            if self._cursor_lock:
+                self._on_chart_right()
             self._draw_all()
             return "break"
         factor = 1 / 1.18 if event.delta > 0 else 1.18
@@ -3877,6 +3936,8 @@ class StockDetailWindow(sb_ui.BaseDialog):
         ns = max(0.0, min(float(total) - new_span, ns))
         self._view = (ns, ns + new_span)
         self._cursor = (event.x, event.y)
+        if self._cursor_lock:
+            self._on_chart_right()
         self._draw_all()
         return "break"
 
@@ -3895,15 +3956,18 @@ class StockDetailWindow(sb_ui.BaseDialog):
         pal, S = self.pal, self.S
         F = self.fonts
         x1, x2, y1, y2 = p["x1"], p["x2"], p["y1"], p["y2"]
-        if not (x1 <= x <= x2):
-            return
-        if not (y1 <= y <= self.chart.winfo_height()):
+        if not (x1 <= x <= x2) or not (y1 <= y <= self.chart.winfo_height()):
+            if not self._cursor_lock:
+                self._clear_cross_info()
             return
         c = self.chart
         bottom = p.get("cross_bottom") or p["y2"]
-        c.create_line(x, y1, x, bottom, fill=pal["muted"], dash=(3, 3), tags="cross")
-        c.create_line(x1, y, x2, y, fill=pal["muted"], dash=(3, 3), tags="cross")
-        info = ""
+        lock = bool(self._cursor_lock)
+        line_fill = pal["text_dim"] if lock else pal["muted"]
+        line_dash = () if lock else (3, 3)      # 锁定=实线, 跟随=虚线
+        c.create_line(x, y1, x, bottom, fill=line_fill, dash=line_dash, tags="cross")
+        c.create_line(x1, y, x2, y, fill=line_fill, dash=line_dash, tags="cross")
+        stats = None
         if p["kind"] == "minute":
             start, end = p["start"], p["end"]
             span = max(1.0, end - start)
@@ -3924,19 +3988,32 @@ class StockDetailWindow(sb_ui.BaseDialog):
             bases = p.get("day_bases") or []
             base = bases[day] if day < len(bases) else (p.get("base") or 0)
             pct = (price - base) / base * 100 if base else 0
-            info = "%s  价 %s  %+.2f%%  均 %s  量 %s" % (
-                tt, D.fmt_price(price, self.q.dp if self.q else 2), pct,
-                D.fmt_price(avg, self.q.dp if self.q else 2), _fmt_lots(vol))
+            dp = self.q.dp if self.q else 2
+            stats = [("时间", tt, pal["accent"]),
+                     ("价格", D.fmt_price(price, dp)),
+                     ("均价", D.fmt_price(avg, dp)),
+                     ("涨跌", "%+.2f%%" % pct, D.change_color(pct, pal)),
+                     ("成交量", _fmt_lots(vol))]
+            self._cross_note = ""
         elif p["kind"] == "kline":
             bars = p["bars"]
             start, end = p["start"], p["end"]
             idx = int(start + (x - x1) / max(1, x2 - x1) * (end - start))
             idx = max(0, min(len(bars) - 1, idx))
             b = bars[idx]
-            pct = (b.close - b.open) / b.open * 100 if b.open else 0
-            info = "%s  开 %s  高 %s  低 %s  收 %s  涨 %.2f%%  量 %s" % (
-                b.date, D.fmt_price(b.open, 2), D.fmt_price(b.high, 2),
-                D.fmt_price(b.low, 2), D.fmt_price(b.close, 2), pct, _fmt_lots(b.volume))
+            prev = bars[idx - 1].close if idx > 0 else 0.0
+            pct = ((b.close - prev) / prev * 100) if prev > 0 else None
+            chg_col = D.change_color(pct if pct is not None else 0.0, pal)
+            amount = getattr(b, "amount", 0.0) or 0.0
+            stats = [("日期", b.date, pal["accent"]),
+                     ("开", D.fmt_price(b.open, 2)),
+                     ("高", D.fmt_price(b.high, 2)),
+                     ("低", D.fmt_price(b.low, 2)),
+                     ("收", D.fmt_price(b.close, 2)),
+                     ("较昨收", ("%+.2f%%" % pct) if pct is not None else "-", chg_col),
+                     ("成交量", _fmt_lots(b.volume)),
+                     ("成交额", D.fmt_amount(amount / 1e4) if amount > 0 else "-")]
+            note = ""
             node = (p.get("bs") or {}).get(idx)
             if node:
                 detail = []
@@ -3945,21 +4022,34 @@ class StockDetailWindow(sb_ui.BaseDialog):
                         "买" if str(t.get("side")) == "buy" else "卖",
                         int(t.get("lots") or 0),
                         D.fmt_price(float(t.get("price") or 0), 2)))
-                info += "   成交 " + " / ".join(detail)
+                note = "成交 " + " / ".join(detail)
                 if len(node["list"]) > 3:
-                    info += " 等%d笔" % len(node["list"])
+                    note += " 等%d笔" % len(node["list"])
                 rounds = min(int(node.get("b") or 0), int(node.get("s") or 0))
                 if rounds:
-                    info += "（做T %d 组）" % rounds
-        if not info:
+                    note += "（做T %d 组）" % rounds
+            self._cross_note = note
+        if stats is None:
             return
-        tw = F.tiny().measure(info) + int(16 * S)
-        tx = x + int(12 * S) if x + tw < x2 else x - tw - int(12 * S)
-        ty = y1 + int(6 * S)
-        draw_round_rect(c, tx, ty, tx + tw, ty + int(24 * S), int(5 * S),
-                        pal["card_bg"], pal["card_border"], 1, tags="cross")
-        c.create_text(tx + int(8 * S), ty + int(12 * S), text=info, anchor="w",
-                      fill=pal["text_dim"], font=F.tiny(), tags="cross")
+        # 回填顶部信息行（不再画浮动提示框，避免遮住 K 线柱体）
+        key = (self.mode, stats[0][1], len(stats))
+        if key != self._cross_key:
+            self._cross_key = key
+            self._cross_info = stats
+            self._draw_header()
+        if lock and self._cross_note:
+            c.create_text(x2 - int(4 * S), self.chart.winfo_height() - int(4 * S),
+                          text=self._cross_note, anchor="se",
+                          fill=pal["warn"], font=F.tiny(), tags="cross")
+
+    def _clear_cross_info(self):
+        """光标离开/解锁：顶部信息行恢复实时行情。"""
+        if self._cross_info is None and self._cross_key is None:
+            return
+        self._cross_info = None
+        self._cross_key = None
+        self._cross_note = ""
+        self._draw_header()
 
     def _time_of_index(self, xv, five=False):
         MIN = self._sess_min()
