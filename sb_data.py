@@ -2122,6 +2122,7 @@ def llm_ask(cfg, prompt: str, system: str = "", timeout: float = 60.0):
     """调 OpenAI 兼容接口 /chat/completions, 返回文本; 失败返回 None。
 
     配置: llm_enabled / llm_base / llm_model / llm_key(或环境变量)。
+    llm_max_tokens: 输出上限（默认 4096；推理型模型思考过程也计入，2000 会被思考吃光导致正文截断）。
     """
     if not isinstance(cfg, dict) or not cfg.get("llm_enabled"):
         return None, "未启用 AI 研判(设置里开启)"
@@ -2138,12 +2139,17 @@ def llm_ask(cfg, prompt: str, system: str = "", timeout: float = 60.0):
         return None, "接口地址/模型名未配置"
     if not base.endswith("/chat/completions"):
         base = base + "/chat/completions"
+    try:
+        max_tokens = int(cfg.get("llm_max_tokens", 4096))
+    except (TypeError, ValueError):
+        max_tokens = 4096
+    max_tokens = max(256, min(16384, max_tokens))
     msgs = []
     if system:
         msgs.append({"role": "system", "content": system})
     msgs.append({"role": "user", "content": prompt})
     body = json.dumps({"model": model, "messages": msgs,
-                       "temperature": 0.4, "max_tokens": 2000}).encode("utf-8")
+                       "temperature": 0.4, "max_tokens": max_tokens}).encode("utf-8")
     try:
         req = urllib.request.Request(base, data=body, method="POST")
         req.add_header("Authorization", "Bearer " + key)

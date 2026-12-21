@@ -6,7 +6,7 @@
 
 不注册账号 · 不装客户端 · 不占半块屏幕 —— 双击 exe，2 秒开始看盘
 
-[![Release](https://img.shields.io/badge/release-v2.3.6-blue)](https://github.com/gdy4803-maker/stock-bar/releases/latest)
+[![Release](https://img.shields.io/badge/release-v2.3.7-blue)](https://github.com/gdy4803-maker/stock-bar/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](https://github.com/gdy4803-maker/stock-bar/releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -27,8 +27,8 @@
 
 ## ⚡ 30 秒上手
 
-1. 到 [Releases](https://github.com/gdy4803-maker/stock-bar/releases/latest) 下 `StockPick-v2.3.6-win64.zip`，解压到任意目录
-2. 双击 `股票智能选股悬浮窗V2.3.6.exe` —— 悬浮条出现在屏幕上，已经在显示行情
+1. 到 [Releases](https://github.com/gdy4803-maker/stock-bar/releases/latest) 下 `StockPick-v2.3.7-win64.zip`，解压到任意目录
+2. 双击 `股票智能选股悬浮窗V2.3.7.exe` —— 悬浮条出现在屏幕上，已经在显示行情
 3. 右键悬浮条 → **管理自选股**，把你关心的股票/ETF 丢进去；按 `Ctrl + Shift + S` 调外观和刷新频率
 
 > 整个文件夹就是程序本体，拷到 U 盘也能跑。移动时**连文件夹一起搬**，`_internal` 是运行时依赖。
@@ -73,9 +73,11 @@
 
 ## 🆕 最近更新
 
-**v2.3.6（当前）** — 多算法模拟盘新增第 4 套「Alpha158 十只等权」：年度冻结模型每日 16:00 出候选，次日开盘 10 只等权买入、5 个交易日轮动，MA20 门控 + 年内 −8% 熔断，开盘价 < 2 元的低价股不买；K 线涨跌幅改为较昨收、柱心与刻度对齐、左栏自适应不压图、左键固定 / 右键取消十字、Ctrl+滚轮缩放；账本保存不再刷爆回收站。
+**v2.3.7（当前）** — AI 研判适配推理型大模型（如 `ling-3.0-flash-fin`）：`max_tokens` 默认提到 4096（新增 `llm_max_tokens` 可调），并修掉模型先输出思考草稿时被截断、把「评分：0-100」模板误当 0 分、观察项混入思考自言自语的问题。
 
-**v2.2.1 → v2.3.6 逐版变化**
+**v2.2.1 → v2.3.7 逐版变化**
+
+- **v2.3.7**：AI 研判适配推理型模型——`llm_ask` 的 `max_tokens` 默认 2000 → 4096，新增配置项 `llm_max_tokens`（256–16384）；解析取最后一段、兼容 markdown 加粗写法、评分排除「0-100」模板
 
 - **v2.3.6**：十只等权低价股过滤（开盘价 < 2 元不买，配置项 `min_price` 可调，0 关闭）
 - **v2.3.5**：账本 / 配置改为原地覆盖保存（不再把旧文件刷进回收站），多算法窗口刷新落盘限频 15 秒
@@ -135,7 +137,7 @@
 
 | 问题 | 解决 |
 |---|---|
-| 双击没反应 / 闪退 | 打开命令行运行 `股票智能选股悬浮窗V2.3.6.exe` 看报错；或先装 VC++ 运行库 |
+| 双击没反应 / 闪退 | 打开命令行运行 `股票智能选股悬浮窗V2.3.7.exe` 看报错；或先装 VC++ 运行库 |
 | 行情不刷新 | 检查网络或改「刷新间隔」；收盘后是静态行情，属正常 |
 | 透明度调太低按钮难点 | Windows 半透明窗口的特性，调回 90% 以上或换浅色主题 |
 | 高分屏字发虚 | 设置里开 DPI 感知（v1.2.9+ 默认开启） |

@@ -376,19 +376,22 @@ def _split_items(block: str) -> list[str]:
 
 
 _LABELS = "结论|评分|动作|理由|风险|观察|建议|点位|下次检查"
+# 行首允许 markdown 前缀（### / > / - / * / • / **），推理型模型常在正文前输出带格式的草稿
+_LINE_HEAD = r"(?:^|\n)[ \t]*(?:[#>*\-•·]+\s*)*"
 
 
 def _block(text: str, label: str) -> str:
-    """取 label 到下一个标签之间的内容。"""
-    pattern = (r"(?:^|\n)\s*(?:%s)\s*[:：]\s*(.*?)(?=\n\s*(?:%s)\s*[:：]|\Z)"
-               % (label, _LABELS))
-    m = re.search(pattern, text, re.S)
-    return m.group(1).strip() if m else ""
+    """取 label 到下一个标签之间的内容；出现多段同名标签时取最后一段。"""
+    pattern = (r"%s%s\s*\*{0,2}\s*[:：]\s*\*{0,2}(.*?)"
+               r"(?=\n[ \t]*(?:[#>*\-•·]+\s*)*(?:%s)\s*\*{0,2}\s*[:：]|\Z)"
+               % (_LINE_HEAD, label, _LABELS))
+    ms = list(re.finditer(pattern, text, re.S))
+    return ms[-1].group(1).strip() if ms else ""
 
 
 def _line(text: str, label: str) -> str:
-    m = re.search(r"(?:^|\n)\s*%s\s*[:：]\s*([^\n]*)" % label, text)
-    return m.group(1).strip() if m else ""
+    ms = list(re.finditer(r"%s%s\s*\*{0,2}\s*[:：]\s*\*{0,2}([^\n]*)" % (_LINE_HEAD, label), text))
+    return ms[-1].group(1).strip() if ms else ""
 
 
 def _parse_sniper(text: str) -> tuple[dict[str, str], str]:
@@ -418,13 +421,15 @@ def parse_result(text: str, code: str = "") -> AIResult:
         r.error = "AI 无返回"
         return r
     r.conclusion = _line(raw, "结论")
-    score_m = re.search(r"评分\s*[:：]\s*(\d{1,3})", raw)
-    if score_m:
+    # 评分取最后一个合法值；排除提示词模板复述（如「评分：0-100 的整数」）——推理模型的思考草稿里会出现
+    score_val = None
+    for m in re.finditer(r"评分\s*\*{0,2}\s*[:：]\s*\*{0,2}\s*(\d{1,3})(?!\s*[-~–—至到]\s*\d)", raw):
         try:
-            s = int(score_m.group(1))
-            r.score = max(0, min(100, s))
+            score_val = max(0, min(100, int(m.group(1))))
         except ValueError:
-            r.score = None
+            pass
+    if score_val is not None:
+        r.score = score_val
     r.action_label = normalize_action(_line(raw, "动作"))
     r.action = next((k for k, v in ACTION_LABELS.items() if v == r.action_label), "")
     reasons = _block(raw, "理由")

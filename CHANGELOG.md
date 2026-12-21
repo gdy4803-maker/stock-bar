@@ -1,7 +1,17 @@
 # 更新日志 (Changelog)
 
 > 股票智能选股悬浮窗 StockPick 的版本更新记录。
-> 当前版本 **v2.3.6** · 查看全部历史版本：[Releases](https://github.com/gdy4803-maker/stock-bar/releases)
+> 当前版本 **v2.3.7** · 查看全部历史版本：[Releases](https://github.com/gdy4803-maker/stock-bar/releases)
+
+---
+
+## v2.3.7 更新（AI 研判适配推理型大模型：思考过程解析 + max_tokens 提到 4096）
+
+### 修复 / 调整
+- **推理型模型（如 `ling-3.0-flash-fin`）AI 研判显示错乱**：这类模型会先输出一大段思考过程，且思考 token 也计入 `max_tokens`。原来固定 `max_tokens=2000` 会被思考吃光、正文截断（`finish_reason=length`），返回内容变成思维链草稿；程序按 6 段格式解析时把草稿里复述的「评分：0-100」误解析成 0 分、和动作冲突，并把自言自语抓进「观察」。
+  - `llm_ask` 的 `max_tokens` 默认从 2000 提为 **4096**，并新增配置项 `llm_max_tokens`（256–16384，可写入 `config.json` 按模型调整）。
+  - 解析器改进：多个同名标签时取**最后一段**（正式输出在思考草稿之后）；兼容 `**结论：**`、`### 结论：`、列表前缀等 markdown 写法；评分解析排除「0-100」模板并取最后一个合法整数。
+- 普通模型（DeepSeek / MIMO 等）行为不变，仍走同一 OpenAI 兼容接口。
 
 ---
 

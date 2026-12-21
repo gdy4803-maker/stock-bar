@@ -54,7 +54,7 @@ from sb_widgets import MenuPopup
 
 APP_NAME = "股票智能选股悬浮窗"
 APP_NAME_EN = "StockPick"
-APP_VERSION = "2.3.6"
+APP_VERSION = "2.3.7"
 REPO_URL = "https://github.com/gdy4803-maker/stock-bar"
 
 if getattr(sys, "frozen", False):
