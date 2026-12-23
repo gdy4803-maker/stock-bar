@@ -27,7 +27,11 @@ from alpha158_features import build_features, feature_names  # noqa: E402
 
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
 QFQ_PAT = re.compile(r'(_\d{4}_\d{2}_\d{2}):"([0-9.]+)"')
-KEEP_BARS = 100
+# 150 根：73 因子最多需要 60 根；v2.3.8 的 M4R2_AMT_SURGE 需 60 日 median + 60 日 MAD（共 119 根）才有末值
+KEEP_BARS = 150
+MIN_BARS = 121
+# 每日 sync 拉取/写入的日线根数：必须 > MIN_BARS，给停牌股留余量
+FETCH_BARS = 230
 
 
 def connect(db):
@@ -61,7 +65,7 @@ def bootstrap(args):
 
 def _fetch_sina(code):
     raw_url = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-               "CN_MarketData.getKLineData?symbol=%s&scale=240&ma=no&datalen=%d" % (code, KEEP_BARS + 20))
+               "CN_MarketData.getKLineData?symbol=%s&scale=240&ma=no&datalen=%d" % (code, FETCH_BARS + 20))
     qfq_url = "https://finance.sina.com.cn/realstock/company/%s/qianfuquan.js?d=%s" % (
         code, time.strftime("%Y-%m-%d"))
     raw = json.loads(urllib.request.urlopen(urllib.request.Request(raw_url, headers=UA), timeout=25)
@@ -71,7 +75,7 @@ def _fetch_sina(code):
     for k, v in QFQ_PAT.findall(qs):
         qmap[k[1:].replace("_", "-")] = float(v)
     rows = []
-    for x in raw[-KEEP_BARS:]:
+    for x in raw[-FETCH_BARS:]:
         day = x["day"]
         o, c, h, l, v = float(x["open"]), float(x["close"]), float(x["high"]), float(x["low"]), float(x["volume"])
         qc = qmap.get(day)
@@ -97,12 +101,15 @@ def sync(args):
             try:
                 code, rows = fut.result()
                 con.executemany("INSERT OR REPLACE INTO bars VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
-                con.commit()
+        # 每 100 只提交一次（逐只 commit 在机械盘/慢盘上 fsync 极慢，同步会被拖到 1 小时以上）
+                if done % 100 == 0:
+                    con.commit()
             except Exception as e:
                 errors.append((futs[fut], repr(e)))
             done += 1
             if done % 100 == 0:
                 print("sync", done, "/", len(codes), "errors", len(errors), flush=True)
+        con.commit()
     print(json.dumps({"codes": len(codes), "errors": len(errors), "details": errors[-5:]}, ensure_ascii=False))
 
 
@@ -129,7 +136,7 @@ def select(args):
             "SELECT date,raw_o,raw_c,raw_h,raw_l,raw_v,raw_amt,q_o,q_c,q_h,q_l "
             "FROM bars WHERE code=? AND date<=? ORDER BY date DESC LIMIT ?",
             (code, signal_date, KEEP_BARS)))
-        if len(bars) < 61:
+        if len(bars) < MIN_BARS:
             continue
         # 只在信号日当天仍有交易数据的标的参与选股；停牌/退市旧数据不能进入 picks。
         if str(bars[0][0]) != str(signal_date):
@@ -146,8 +153,11 @@ def select(args):
         v = np.array([x[5] for x in bars], dtype="float64") * factor
         amt = np.array([x[6] for x in bars], dtype="float64")
         mat, got = build_features(o, c, h, l, v, amt)
-        if got != names:
+        want = list(names)
+        # 兼容旧 bundle：bundle 里的 feature_names 是 got 的前缀时只取前 len(want) 列（v2.3.8 起追加了 M4 因子）
+        if len(want) > len(got) or list(got[:len(want)]) != want:
             raise RuntimeError("feature order mismatch")
+        mat = mat[:, :len(want)]
         if not np.isfinite(mat[-1]).all():
             continue
         rets = np.diff(c[-22:]) / c[-22:-1]

@@ -16,8 +16,8 @@ from tkinter import messagebox, ttk
 import sb_data as D
 from sb_theme import (KEY_COLOR, apply_dark_titlebar, center_on_bar,
                       draw_round_rect, focus_window, force_topmost, set_topmost)
-from sb_widgets import (CanvasButton, Segmented, SizeHandle, Slider, Switch,
-                        make_entry, setup_ttk)
+from sb_widgets import (CanvasButton, Segmented, SizeHandle, Slider, Stepper,
+                        Switch, make_entry, setup_ttk)
 
 
 def auction_phase(now=None) -> str:
@@ -1137,6 +1137,31 @@ class InfoCard:
         bx, by, bw, bh = self.app.bar_rect()
         scr = self.app.screen
         w, h = self.w, self.h
+        if (getattr(self.app, "cfg", {}) or {}).get("appearance") == "multi":
+            # 多股同看: 卡片放在列表左侧或右侧(取空间大且放得下的一侧), 垂直对齐悬停行
+            wx, wy, ww, wh = scr.work_area(bx + bw // 2, by + bh // 2)
+            gap = 8
+            space_left = bx - (wx + 8)
+            space_right = (wx + ww - 8) - (bx + bw)
+            if space_right >= w and space_right >= space_left:
+                x = bx + bw + gap
+            elif space_left >= w:
+                x = bx - w - gap
+            elif space_right >= space_left:
+                x = bx + bw + gap
+            else:
+                x = bx - w - gap
+            cy = by + bh / 2
+            hk = getattr(self.app, "_hover_row_key", None)
+            if hk:
+                for r in getattr(self.app, "_rows", []):
+                    if (r["kind"], r["code"]) == hk:
+                        cy = by + (r["y0"] + r["y1"]) / 2
+                        break
+            y = int(cy - h / 2)
+            x, y = scr.clamp(int(x), y, w, h, pad=8)
+            self.win.geometry(f"{w}x{h}+{x}+{y}")
+            return
         x = bx + (bw - w) // 2
         y = by + bh + 8
         if y + h > scr.vy + scr.vh - 8:
@@ -1639,7 +1664,9 @@ class SettingsWindow(BaseDialog):
             if hasattr(self, "show_name_sw"):
                 self.show_name_sw.set(bool(self.app.cfg.get("show_name", True)))
             if hasattr(self, "dock_sw"):
-                self.dock_sw.set(bool(self.app.cfg.get("dock_taskbar")))
+                self._sync_dock_switch()
+            if hasattr(self, "multi_count_step"):
+                self._refresh_multi_count_hint()
             if hasattr(self, "autostart_sw"):
                 state = self.app.autostart_state()
                 if state is None:
@@ -1682,8 +1709,18 @@ class SettingsWindow(BaseDialog):
         pal, S = self.pal, self.S
         sec = self.section(parent, "外观")
         r = self.row(sec, "显示样式")
-        Segmented(r, [("pill", "胶囊"), ("compact", "紧凑")], self.app.cfg["appearance"],
+        Segmented(r, [("pill", "胶囊"), ("compact", "紧凑"), ("multi", "多股")],
+                  self.app.cfg["appearance"],
                   self._set_appearance, pal, self.fonts).pack(side="left")
+        r = self.row(sec, "同时查看")
+        n_stocks = len(self.app.cfg.get("stocks") or [])
+        self.multi_count_step = Stepper(
+            r, int(self.app.cfg.get("multi_view_count", 5)), 1, max(1, n_stocks),
+            self._set_multi_count, pal, self.fonts, scale=S, bg=pal["panel_alt"])
+        self.multi_count_step.pack(side="left", pady=2)
+        self.multi_count_hint = tk.Label(r, text="", bg=pal["panel_alt"],
+                                         fg=pal["faint"], font=self.fonts.tiny())
+        self.multi_count_hint.pack(side="left", padx=(10, 0))
         r = self.row(sec, "界面配色")
         Segmented(r, [("dark", "深色"), ("light", "浅色")], self.app.cfg["theme"],
                   self._set_theme, pal, self.fonts).pack(side="left")
@@ -1712,6 +1749,7 @@ class SettingsWindow(BaseDialog):
         tk.Label(r, text="设置/帮助/详细/标签等所有窗口",
                  bg=pal["panel_alt"], fg=pal["faint"],
                  font=self.fonts.tiny()).pack(side="left", padx=(10, 0))
+        self._refresh_multi_count_hint()
 
     def _build_window(self, parent):
         pal = self.pal
@@ -1724,8 +1762,10 @@ class SettingsWindow(BaseDialog):
         self.dock_sw = Switch(r, bool(self.app.cfg.get("dock_taskbar")), self._set_dock,
                               pal, self.S)
         self.dock_sw.pack(side="left", pady=2)
-        tk.Label(r, text="固定在任务栏，可左右拖动", bg=pal["panel_alt"],
-                 fg=pal["faint"], font=self.fonts.tiny()).pack(side="left", padx=(10, 0))
+        self.dock_hint = tk.Label(r, text="固定在任务栏，可左右拖动", bg=pal["panel_alt"],
+                                  fg=pal["faint"], font=self.fonts.tiny())
+        self.dock_hint.pack(side="left", padx=(10, 0))
+        self._sync_dock_switch()
         r = self.row(sec, "开机启动")
         # 不在界面线程里等 schtasks(部分机器要 5 秒+)：先用缓存，没探测完就稍后再刷新
         state = self.app.autostart_state()
@@ -2199,7 +2239,7 @@ class SettingsWindow(BaseDialog):
         """给设置里所有输入框绑定"打字即保存"(防抖 0.6 秒), 不必切焦点。"""
         def walk(w):
             for ch in w.winfo_children():
-                if isinstance(ch, tk.Entry):
+                if isinstance(ch, tk.Entry) and not getattr(ch, "_skip_autosave", False):
                     ch.bind("<KeyRelease>", self._on_entry_edit, add="+")
                 walk(ch)
         walk(self.win)
@@ -2245,7 +2285,56 @@ class SettingsWindow(BaseDialog):
 
     def _set_appearance(self, value):
         self.app.cfg["appearance"] = value
+        if value == "multi":
+            self.app.cfg["dock_taskbar"] = False     # 多股同看禁止嵌入任务栏
         self._apply()
+        self._sync_dock_switch()
+        self._refresh_multi_count_hint()
+
+    def _set_multi_count(self, value):
+        n = len(self.app.cfg.get("stocks") or [])
+        self.app.cfg["multi_view_count"] = max(1, min(max(1, n), int(value)))
+        self._apply()
+        self._refresh_multi_count_hint()
+
+    def _refresh_multi_count_hint(self):
+        """同步「同时查看」步进器: 上限=自选股数, 仅多股样式可用。"""
+        try:
+            n = len(self.app.cfg.get("stocks") or [])
+            multi = self.app.cfg.get("appearance") == "multi"
+            if hasattr(self, "multi_count_step"):
+                try:
+                    mvc = int(self.app.cfg.get("multi_view_count", 5))
+                except (TypeError, ValueError):
+                    mvc = 5
+                self.multi_count_step.set_range(1, max(1, n))
+                self.multi_count_step.set(max(1, min(max(1, n), mvc)))
+                self.multi_count_step.set_enabled(multi and n > 0)
+            if hasattr(self, "multi_count_hint"):
+                if n <= 0:
+                    text = "暂无自选股"
+                elif not multi:
+                    text = "切到「多股」样式后可用 · 最多 %d 只" % n
+                else:
+                    text = "列表显示自选前 %d 只（最多 %d 只）" % (
+                        max(1, min(n, int(self.app.cfg.get("multi_view_count", 5)))), n)
+                self.multi_count_hint.config(text=text)
+        except Exception:
+            pass
+
+    def _sync_dock_switch(self):
+        """多股样式下「嵌入任务栏」置灰并提示。"""
+        try:
+            multi = self.app.cfg.get("appearance") == "multi"
+            if hasattr(self, "dock_sw"):
+                self.dock_sw.set(bool(self.app.cfg.get("dock_taskbar")))
+                self.dock_sw.set_enabled(not multi)
+            if hasattr(self, "dock_hint"):
+                self.dock_hint.config(
+                    text="多股样式不支持嵌入任务栏" if multi else "固定在任务栏，可左右拖动",
+                    fg=self.pal["warn"] if multi else self.pal["faint"])
+        except Exception:
+            pass
 
     def _set_theme(self, value):
         self.app.cfg["theme"] = value
@@ -2357,9 +2446,11 @@ class SettingsWindow(BaseDialog):
             pass
 
     def _set_dock(self, value):
+        if self.app.cfg.get("appearance") == "multi":
+            self._sync_dock_switch()          # 多股样式不支持嵌入任务栏
+            return
         self.app.set_dock(bool(value))
-        if hasattr(self, "dock_sw"):
-            self.dock_sw.set(bool(self.app.cfg.get("dock_taskbar")))
+        self._sync_dock_switch()
 
     def _set_interval(self, value):
         self.app.cfg["interval_seconds"] = float(value)

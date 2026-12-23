@@ -5,7 +5,9 @@ This module is intentionally kept outside the tkinter main program: it needs
 numpy/pandas and will be used by the standalone inference engine (P1).
 
 Feature order is identical to the recovered training script:
-kbar 9, price 4, rolling 12 * windows (5/10/20/30/60) = 73.
+kbar 9, price 4, rolling 12 * windows (5/10/20/30/60) = 73,
+then 7 M4-enhanced factors appended (v2.3.8): M4_PATH_EFF M4_PV_CORR M4_AMT_FLOW
+M4_GAP_SPLIT M4_DOWNSIDE_ASYM M4R2_AMT_SURGE M4R2_EXT_EXHAUST -> 80 total.
 """
 from __future__ import annotations
 
@@ -64,6 +66,34 @@ def build_features(o, c, h, l, v, amt):
         dv = v.diff()
         feats["VSUMP%d" % w] = dv.clip(lower=0).rolling(w, min_periods=w).sum() / (
             dv.abs().rolling(w, min_periods=w).sum() + EPS)
+    # ---- M4 增强因子（MiniMax M4 交付，2026-12-21，两轮回测筛出 7 个；只追加在末尾，顺序与训练一致）----
+    r_pct = c.pct_change()
+    # 第一轮 5 个
+    disp = c / c.shift(10) - 1.0
+    path = r_pct.abs().rolling(10, min_periods=5).sum()
+    feats["M4_PATH_EFF"] = (disp / (path + EPS)).clip(-1.0, 1.0)
+    damt = np.log(amt.where(amt > 0)).diff()
+    feats["M4_PV_CORR"] = r_pct.rolling(20, min_periods=10).corr(damt).clip(-1.0, 1.0)
+    signed_amt = np.sign(c.diff()) * amt
+    flow = signed_amt.rolling(10, min_periods=5).sum()
+    total = amt.rolling(10, min_periods=5).sum()
+    feats["M4_AMT_FLOW"] = (flow / (total + EPS)).clip(-1.0, 1.0)
+    gap = np.log((o / c.shift(1)).clip(lower=EPS))
+    intraday = np.log((c / o).clip(lower=EPS))
+    scale_gap = r_pct.rolling(20, min_periods=10).std() * np.sqrt(5.0)
+    feats["M4_GAP_SPLIT"] = ((gap.rolling(5).sum() - intraday.rolling(5).sum()) / (scale_gap + EPS)).clip(-5.0, 5.0)
+    up_sq = np.sqrt((r_pct.clip(lower=0.0) ** 2).rolling(20, min_periods=10).mean())
+    down_sq = np.sqrt((r_pct.clip(upper=0.0) ** 2).rolling(20, min_periods=10).mean())
+    feats["M4_DOWNSIDE_ASYM"] = ((down_sq - up_sq) / (down_sq + up_sq + EPS)).clip(-1.0, 1.0)
+    # 第二轮 2 个强因子（另有 8 个弱因子未收）
+    la = np.log(amt + EPS)
+    la_med = la.rolling(60).median()
+    la_mad = (la - la_med).abs().rolling(60).mean()
+    feats["M4R2_AMT_SURGE"] = ((la - la_med) / (1.4826 * la_mad + EPS)).clip(-5.0, 5.0)
+    r_log = np.log(c / c.shift(1))
+    r3 = np.log(c / c.shift(3))
+    scale3 = r_log.rolling(20).std() * np.sqrt(3) + EPS
+    feats["M4R2_EXT_EXHAUST"] = (-(r3 / scale3)).clip(-5.0, 5.0)
     names = list(feats.keys())
     mat = np.empty((len(c), len(names)), dtype="float32")
     for i, k in enumerate(names):

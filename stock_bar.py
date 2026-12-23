@@ -54,7 +54,7 @@ from sb_widgets import MenuPopup
 
 APP_NAME = "股票智能选股悬浮窗"
 APP_NAME_EN = "StockPick"
-APP_VERSION = "2.3.7"
+APP_VERSION = "2.3.12"
 REPO_URL = "https://github.com/gdy4803-maker/stock-bar"
 
 if getattr(sys, "frozen", False):
@@ -82,7 +82,8 @@ DEFAULT_CONFIG = {
     "holdings": {},
     "holdings_layout": {},           # 持仓窗口布局记忆(尺寸/两个列表高度)
     "fees": dict(D.DEFAULT_FEES),   # 交易手续费: 佣金费率/起收/印花税
-    "appearance": "pill",     # pill=胶囊(带名称) | compact=紧凑(仅数字)
+    "appearance": "pill",     # pill=胶囊(带名称) | compact=紧凑(仅数字) | multi=多股同看
+    "multi_view_count": 5,    # 多股同看：列表显示的个股数量(上限=自选股数)
     "theme": "dark",          # dark | light
     "show_name": True,        # 胶囊里是否显示股票名称
     "cn_colors": True,        # True=红涨绿跌, False=绿涨红跌
@@ -183,8 +184,13 @@ def normalize_config(raw: dict | None) -> dict:
     cfg["cn_colors"] = bool(cfg.get("cn_colors", True))
     if cfg.get("appearance") == "minimal":
         cfg["appearance"] = "compact"
-    if cfg.get("appearance") not in ("pill", "compact"):
+    if cfg.get("appearance") not in ("pill", "compact", "multi"):
         cfg["appearance"] = "pill"
+    try:
+        mvc = int(cfg.get("multi_view_count", 5))
+    except (TypeError, ValueError):
+        mvc = 5
+    cfg["multi_view_count"] = max(1, min(max(1, len(cfg.get("stocks") or [])), mvc))
     if cfg.get("card_mode") not in ("detail", "simple"):
         cfg["card_mode"] = "detail"
     try:
@@ -202,6 +208,8 @@ def normalize_config(raw: dict | None) -> dict:
     if cfg.get("theme") not in ("dark", "light"):
         cfg["theme"] = "dark"
     cfg["dock_taskbar"] = bool(cfg.get("dock_taskbar", False))
+    if cfg.get("appearance") == "multi":
+        cfg["dock_taskbar"] = False      # 多股同看不支持嵌入任务栏
     cfg["alpha_auto_enabled"] = bool(cfg.get("alpha_auto_enabled", True))
     raw_time = str(cfg.get("alpha_auto_time") or "16:00").strip()
     try:
@@ -706,6 +714,15 @@ class StockBar:
         self._pressed = False
         self._hovering = False
         self._hover_zone = "pick"
+        self._hover_code = ""            # 多股样式: 当前悬停的个股代码
+        self._hover_row_key = None       # 多股样式: 当前悬停行 (kind, code)
+        self._last_pointer = None        # 上一次轮询的鼠标位置(区分"键盘换焦点"与"鼠标换行")
+        self._rows = []                  # 多股样式: 各行命中区 [{kind, code, y0, y1}]
+        self._multi_top = 0              # 兼容旧字段(已不再滚动); 真正的行内容见 _multi_slots
+        self._multi_slots = []           # 多股样式: 每行显示的股票(自选子集, 可单独换股)
+        self._multi_focus = 0            # 多股样式: 当前焦点行下标(快捷键只换这一行)
+        self._active_appearance = ""     # 已生效的显示样式(用于识别"刚打开多股"时重排持仓优先)
+        self._drag_moved = False         # 本次按下是否已超过拖动阈值
         self._hover_after = None
         self._auction_saved = ""         # 竞价数据当天是否已存盘
         self._ai_auto_date = ""          # AI 研判当天是否已自动跑过
@@ -782,7 +799,9 @@ class StockBar:
         self.input_frame = tk.Frame(self.input, bg=INPUT_BG)
         self.input_frame.pack(fill="both", expand=True)
 
-        for w in (self.input, self.input_frame):
+        for w in (self.input,):
+            # 只绑 Toplevel: 子控件的 bindtags 天然包含 Toplevel, 避免 input 与 input_frame
+            # 双绑定导致 press/release 各触发两次
             w.bind("<Button-1>", self._on_press)
             w.bind("<B1-Motion>", self._on_drag)
             w.bind("<ButtonRelease-1>", self._on_release)
@@ -815,6 +834,7 @@ class StockBar:
         self._card = sb_ui.InfoCard(self)
         self._render_bar(force=True)
         self._restack_bar()
+        self._active_appearance = self.cfg.get("appearance", "")
         self._restart_worker()
         self._after_queue = self.root.after(100, self._poll_queue)
         self._after_mouse = self.root.after(100, self._poll_mouse)
@@ -844,6 +864,17 @@ class StockBar:
         except Exception:
             pass
 
+    def _enforce_click_through(self):
+        """重设文字层/背景层的鼠标穿透。
+
+        Tk 的 wm attributes(-alpha / -topmost / -transparentcolor) 会重建窗口样式,
+        把 WS_EX_TRANSPARENT 清掉; 一旦文字层或背景层压在交互层上方又不再穿透,
+        点击就会被它们吞掉(多股列表点行没反应、右键菜单/拖动失效)。
+        每次改完窗口属性或调整层级后都要重设。
+        """
+        self._make_click_through(self.root)
+        self._make_click_through(self.bg)
+
     def _log(self, msg: str) -> None:
         try:
             with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -856,8 +887,15 @@ class StockBar:
         if self.pick_index >= len(self.pick_codes):
             self.pick_index = 0
         self.index_code = D.normalize_code(str(self.cfg.get("index", "sh000001")), as_index=True)
+        if self.cfg.get("appearance") == "multi":
+            self._sync_multi_slots()
 
     def _current_pick_code(self) -> str:
+        if self.cfg.get("appearance") == "multi":
+            slots = getattr(self, "_multi_slots", None) or []
+            focus = int(getattr(self, "_multi_focus", 0) or 0)
+            if slots and 0 <= focus < len(slots):
+                return slots[focus]
         if not self.pick_codes:
             return ""
         return self.pick_codes[self.pick_index % len(self.pick_codes)]
@@ -886,13 +924,15 @@ class StockBar:
             return pal["neg"]
         return pal["flat"]
 
-    def _flash_color(self, role: str, color: str, pal=None) -> str:
+    def _flash_apply(self, color: str, until: float, pal=None) -> str:
         pal = pal or self.pal
-        until = self._flash.get(role, 0)
         if until > time.time():
             # 浅色背景用压暗, 深色背景用提亮, 保证闪烁可见
             return darken(color, 0.30) if pal.get("name") == "light" else lighten(color, 0.42)
         return color
+
+    def _flash_color(self, role: str, color: str, pal=None) -> str:
+        return self._flash_apply(color, self._flash.get(role, 0), pal)
 
     def _pct_of(self, code: str) -> float | None:
         q = self.quotes.get(code)
@@ -949,6 +989,336 @@ class StockBar:
             add(_index_short(idx.name) if idx else "指数", F.label(), pal["muted"], 9, "idxname")
             add(idx_text, F.num(), idx_color, 4, "index")
         return parts, 12 * S, 0
+
+    # ---------- 多股同看（appearance == "multi"）----------
+    def _multi_active(self) -> bool:
+        return self.cfg.get("appearance") == "multi" and bool(self.pick_codes)
+
+    def _multi_count(self, codes=None) -> int:
+        codes = self.pick_codes if codes is None else codes
+        try:
+            n = int(self.cfg.get("multi_view_count", 5) or 5)
+        except (TypeError, ValueError):
+            n = 5
+        return max(1, min(max(1, len(codes or [])), n))
+
+    def _held_codes(self) -> list[str]:
+        """当前仍有持仓(lots>0)的股票代码(按 config holdings 顺序)。"""
+        holdings = self.cfg.get("holdings") or {}
+        out = []
+        for code, h in holdings.items():
+            if not code or not isinstance(h, dict):
+                continue
+            try:
+                pos, _ = D.position_of(h.get("trades") or [])
+                if pos.lots > 0:
+                    out.append(D.normalize_code(code))
+            except Exception:
+                continue
+        return out
+
+    def _multi_priority_codes(self) -> list[str]:
+        """多股列表的填充顺序: 自选里的持仓股优先, 其余按自选顺序。"""
+        codes = self.pick_codes or []
+        held = set(self._held_codes())
+        first = [c for c in codes if c in held]
+        rest = [c for c in codes if c not in held]
+        return first + rest
+
+    def _sync_multi_slots(self, reset: bool = False):
+        """校准多股列表的每一行: 去掉已不在自选的股, 不足 N 只时从自选补足。
+
+        每行独立绑定一只自选股; 换股只换那一行, 其余行不动。
+        reset=True(刚打开多股)时按"持仓股优先"重排; 否则保留现有行再从持仓/自选补足。
+        """
+        codes = self.pick_codes or []
+        if not codes:
+            self._multi_slots = []
+            self._multi_focus = 0
+            return
+        n = self._multi_count(codes)
+        slots = []
+        if not reset:
+            for c in (getattr(self, "_multi_slots", None) or []):
+                if c in codes and c not in slots:
+                    slots.append(c)
+                if len(slots) >= n:
+                    break
+        for c in self._multi_priority_codes():
+            if len(slots) >= n:
+                break
+            if c not in slots:
+                slots.append(c)
+        self._multi_slots = slots
+        if not slots:
+            self._multi_focus = 0
+        else:
+            try:
+                f = int(getattr(self, "_multi_focus", 0) or 0)
+            except (TypeError, ValueError):
+                f = 0
+            self._multi_focus = max(0, min(f, len(slots) - 1))
+        self._sync_pick_from_multi()
+
+    def _sync_pick_from_multi(self):
+        """把当前焦点行的股票同步到 pick_index(单行模式的"当前股"字段)。"""
+        slots = getattr(self, "_multi_slots", None) or []
+        focus = int(getattr(self, "_multi_focus", 0) or 0)
+        if slots and 0 <= focus < len(slots) and slots[focus] in self.pick_codes:
+            self.pick_index = self.pick_codes.index(slots[focus])
+
+    def _visible_pick_codes(self) -> list[str]:
+        """多股样式显示的个股: 每一行各自绑定的自选股(不随滚动/选中重排)。"""
+        if not self.pick_codes:
+            self._multi_slots = []
+            self._multi_focus = 0
+            return []
+        self._sync_multi_slots()
+        return list(self._multi_slots)
+
+    def _multi_cycle_slot(self, slot: int, delta: int) -> bool:
+        """把第 slot 行换成自选里的下一只/上一只(跳过其它行正在显示的), 其余行不变。"""
+        slots = getattr(self, "_multi_slots", None) or []
+        codes = self.pick_codes or []
+        if not slots or not codes or not (0 <= slot < len(slots)):
+            return False
+        cur = slots[slot]
+        other = set(slots) - {cur}
+        cand = None
+        if cur in codes:
+            base = codes.index(cur)
+            total = len(codes)
+            step_dir = 1 if delta >= 0 else -1
+            for step in range(1, total + 1):
+                c = codes[(base + step_dir * step) % total]
+                if c not in other:
+                    cand = c
+                    break
+        else:
+            for c in codes:
+                if c not in other:
+                    cand = c
+                    break
+        if not cand or cand == cur:
+            return False
+        slots[slot] = cand
+        self._multi_focus = slot
+        self._sync_pick_from_multi()
+        return True
+
+    def _flash_until_stock(self, code: str) -> float:
+        until = self._flash.get("pick:" + code, 0)
+        if code == self._current_pick_code():
+            until = max(until, self._flash.get("pick", 0))
+        return until
+
+    def _multi_rows(self):
+        """构造多股列表行（未布局）: 个股行 + 持仓行 + 上证行, 两列对齐。"""
+        pal, F, S = self._text_palette(), self.fonts, self.scale
+        show_name = bool(self.cfg.get("show_name", True))
+        rows = []
+        for slot, code in enumerate(self._visible_pick_codes()):
+            q = self.quotes.get(code)
+            pct = D.today_pct(q)
+            color = self._flash_apply(self._color(pct, pal), self._flash_until_stock(code), pal)
+            label = _short_name(q.name, 4) if q else D.code_digits(code)
+            if not show_name:
+                label = ""
+            selected = slot == int(getattr(self, "_multi_focus", 0) or 0)
+            rows.append({"kind": "stock", "code": code, "slot": slot, "label": label,
+                         "value": D.fmt_pct(pct),
+                         "label_color": pal["text"] if selected else pal["text_dim"],
+                         "value_color": color, "label_font": F.name(),
+                         "value_font": F.num(),
+                         "selected": selected})
+        pnl = self._pnl_display_value()
+        if pnl is not None:
+            if rows:
+                rows.append({"kind": "sep"})
+            if self.cfg.get("pnl_display", "money") == "pct":
+                ptext = D.fmt_pct(pnl)
+            else:
+                ptext = D.fmt_money_signed(pnl)
+            rows.append({"kind": "pnl", "code": "", "label": "持仓" if show_name else "", "value": ptext,
+                         "label_color": pal["muted"],
+                         "value_color": self._flash_color("pnl", self._color(pnl, pal), pal),
+                         "label_font": F.label(), "value_font": F.num()})
+        if self.index_code:
+            if rows and rows[-1]["kind"] != "sep":
+                rows.append({"kind": "sep"})
+            idx = self.quotes.get(self.index_code)
+            idx_pct = D.today_pct(idx)
+            rows.append({"kind": "index", "code": self.index_code,
+                         "label": ((_index_short(idx.name) if idx else "指数") if show_name else ""),
+                         "value": D.fmt_pct(idx_pct),
+                         "label_color": pal["muted"],
+                         "value_color": self._flash_color("index", self._color(idx_pct, pal), pal),
+                         "label_font": F.label(), "value_font": F.num()})
+        return rows
+
+    def _multi_metrics(self, rows, S):
+        """量多股列表尺寸: 两列对齐, 标签列取最宽, 数值列右对齐。"""
+        line_h = 0
+        for r in rows:
+            if r["kind"] == "sep":
+                continue
+            line_h = max(line_h, r["label_font"].metrics("linespace"),
+                         r["value_font"].metrics("linespace"))
+        if not line_h:
+            line_h = int(16 * S)
+        label_w = value_w = 0
+        for r in rows:
+            if r["kind"] == "sep":
+                continue
+            label_w = max(label_w, r["label_font"].measure(r["label"]))
+            value_w = max(value_w, r["value_font"].measure(r["value"]))
+        pad_x = int(14 * S)
+        pad_y = int(9 * S)
+        row_h = line_h + int(7 * S)
+        sep_h = int(10 * S)
+        col_gap = int(16 * S)
+        inner_w = max(label_w + col_gap + value_w, int(56 * S))
+        total_w = pad_x * 2 + inner_w
+        total_h = pad_y * 2
+        for r in rows:
+            total_h += sep_h if r["kind"] == "sep" else row_h
+        return {"pad_x": pad_x, "pad_y": pad_y, "row_h": row_h, "sep_h": sep_h,
+                "label_w": label_w, "value_w": value_w, "col_gap": col_gap,
+                "inner_w": inner_w, "w": total_w, "h": total_h, "line_h": line_h}
+
+    def _row_at(self, rel_y: float):
+        """多股样式: 窗口内 y 坐标 → 命中行 {kind, code, y0, y1}; 分隔线/空白返回 None。"""
+        if self.cfg.get("appearance") != "multi":
+            return None
+        for r in getattr(self, "_rows", []):
+            if r["y0"] <= rel_y < r["y1"]:
+                return r
+        return None
+
+    def _resolve_multi_hover(self, rel_y: float, pointer_moved: bool):
+        """多股样式: 决定当前悬停行 (kind, code)。
+
+        鼠标没动时保留已有悬停行: 键盘切股/点击后焦点可以停在别的行,
+        不会在下一个 100ms 轮询里被鼠标位置抢回去; 鼠标一动立即恢复跟随鼠标。
+        """
+        key = getattr(self, "_hover_row_key", None)
+        if not pointer_moved and key:
+            for r in getattr(self, "_rows", []):
+                if (r["kind"], r["code"]) == key:
+                    return key
+        row = self._row_at(rel_y)
+        return (row["kind"], row["code"]) if row is not None else None
+
+    def _set_hover_row(self, kind: str, code: str):
+        """点击行后把悬停焦点固定到该行(卡片/快捷键据此切换)。"""
+        self._hovering = True
+        self._hover_zone = kind
+        self._hover_code = code
+        self._hover_row_key = (kind, code)
+
+    def _hover_target_code(self) -> str:
+        """AI 研判 / 详情卡 的目标股: 多股样式悬停个股行优先, 其余用当前选中股。"""
+        if self.cfg.get("appearance") == "multi" and getattr(self, "_hover_row_key", None):
+            kind, code = self._hover_row_key
+            if kind == "stock" and code:
+                return code
+        return self._current_pick_code()
+
+    def _render_multi(self, force: bool = False):
+        S, pal = self.scale, self.pal
+        rows = self._multi_rows()
+        wx, wy, ww, wh = self.screen.work_area(self._x + self._w // 2, self._y + self._h // 2)
+        max_h = max(int(90 * S), wh - int(24 * S))
+        # 屏幕高度保护: 行数多到超过工作区高度时, 从末尾个股行开始裁
+        m = self._multi_metrics(rows, S)
+        while m["h"] > max_h and any(r["kind"] == "stock" for r in rows):
+            for i in range(len(rows) - 1, -1, -1):
+                if rows[i]["kind"] == "stock":
+                    del rows[i]
+                    break
+            m = self._multi_metrics(rows, S)
+        width, height = int(round(m["w"])), int(round(m["h"]))
+        y = m["pad_y"]
+        for r in rows:
+            hh = m["sep_h"] if r["kind"] == "sep" else m["row_h"]
+            r["y0"], r["y1"] = y, y + hh
+            y += hh
+        self._rows = [{"kind": r["kind"], "code": r["code"], "slot": r.get("slot"),
+                       "y0": r["y0"], "y1": r["y1"]}
+                      for r in rows if r["kind"] != "sep"]
+        sig = ("multi", round(float(self.cfg.get("opacity", 1.0)), 2),
+               round(float(self.cfg.get("bg_opacity", 1.0)), 2),
+               self.cfg["theme"], self.cfg["font_size"], self.cfg["show_name"],
+               bool(self.cfg.get("cn_colors", True)), self._hovering, self._pressed,
+               self._error, self._hover_row_key, self._current_pick_code(),
+               int(getattr(self, "_multi_focus", 0) or 0),
+               tuple((r["kind"], r.get("label", ""), r.get("value", ""), r.get("value_color", ""),
+                      r.get("selected"), r.get("label_color", "")) for r in rows))
+        if not force and sig == getattr(self, "_bar_sig", None) and (width, height) == (self._w, self._h):
+            return
+        self._bar_sig = sig
+        # 必须清空两层画布再画: 否则每次刷新/悬停/点击都在旧文字上叠一层 -> 糊成一坨
+        self.canvas.delete("all")
+        self.bg_canvas.delete("all")
+        text_op = float(self.cfg.get("opacity", 1.0))
+        restack = False
+        bg_op = self._effective_bg_op()
+        try:
+            bg_a = max(0.0, min(1.0, bg_op))
+            if bg_a != self._bg_alpha_on:
+                self._bg_alpha_on = bg_a
+                self.bg.attributes("-alpha", bg_a)
+                restack = True
+            tx_a = max(0.0, min(1.0, text_op))
+            if tx_a != self._text_alpha_on:
+                self._text_alpha_on = tx_a
+                self.root.attributes("-alpha", tx_a)
+                restack = True
+        except tk.TclError:
+            pass
+        if self._apply_text_key():
+            restack = True
+        self._enforce_click_through()    # -alpha 也会清掉穿透样式
+        restack = self._resize_bar(width, height) or restack
+        radius = min(11 * S, width / 2, height / 2)
+        hovered = None
+        if self._hover_row_key:
+            for r in rows:
+                if r["kind"] != "sep" and (r["kind"], r["code"]) == self._hover_row_key:
+                    hovered = r
+                    break
+        if bg_op > 0.001:
+            fill = pal["press"] if self._pressed else pal["bar_bg"]
+            if self._error:
+                border = pal["warn"]
+            elif self._hovering:
+                border = mix(pal["bar_border"], pal["accent"], 0.35)
+            else:
+                border = pal["bar_border"]
+            draw_round_rect(self.bg_canvas, 0.5, 0.5, width - 0.5, height - 0.5,
+                            radius, fill, border, 1)
+        c = self.canvas
+        lx = m["pad_x"]
+        rx = width - m["pad_x"] - 1
+        for r in rows:
+            if r["kind"] == "sep":
+                sy = (r["y0"] + r["y1"]) / 2
+                c.create_line(m["pad_x"] * 0.5, sy, width - m["pad_x"] * 0.5, sy,
+                              fill=pal["border"])
+                continue
+            if hovered is not None and r is hovered:
+                # 悬停行高亮(画在文字层, 纯文字模式也可见)
+                draw_round_rect(c, 4 * S, r["y0"] - 1 * S, width - 4 * S, r["y1"] + 1 * S,
+                                max(4 * S, radius - 5 * S),
+                                mix(pal["bar_bg"], pal["accent"], 0.24), "", 1)
+            cy = (r["y0"] + r["y1"]) / 2 - 0.5
+            if r["label"]:
+                c.create_text(lx, cy, text=r["label"], anchor="w",
+                              fill=r["label_color"], font=r["label_font"])
+            c.create_text(rx, cy, text=r["value"], anchor="e",
+                          fill=r["value_color"], font=r["value_font"])
+        if restack:
+            self._restack_bar()
 
     def _effective_bg_op(self) -> float:
         """实际生效的背景不透明度: 嵌入任务栏时不画胶囊底色。"""
@@ -1011,6 +1381,7 @@ class StockBar:
             self.root.attributes("-transparentcolor", key)
         except tk.TclError:
             pass
+        self._enforce_click_through()    # -transparentcolor 会清掉穿透样式
         return True
 
     def _restack_bar(self):
@@ -1042,6 +1413,7 @@ class StockBar:
                 win = getattr(dlg, "win", None)
                 if win is not None and getattr(dlg, "_dialog_topmost", True):
                     force_topmost(win)
+            self._enforce_click_through()
         except tk.TclError:
             pass
 
@@ -1065,6 +1437,9 @@ class StockBar:
 
     def _render_bar(self, force: bool = False):
         if not self.root.winfo_exists():
+            return
+        if self._multi_active():
+            self._render_multi(force)
             return
         parts, pad, _ = self._bar_parts()
         line_h = max(p["font"].metrics("linespace") for p in parts) if parts else 16
@@ -1110,6 +1485,7 @@ class StockBar:
             pass
         if self._apply_text_key():
             restack = True
+        self._enforce_click_through()    # -alpha 也会清掉穿透样式
         # 属性变化落定后再改几何: Tk 的 geometry() 是异步的,
         # 属性触发的窗口刷新会把未落地的移动请求冲掉
         restack = self._resize_bar(width, h) or restack
@@ -1213,17 +1589,25 @@ class StockBar:
         self._pressed = True
         self._render_bar(force=True)
         self._drag = (event.x_root, event.y_root, self._x, self._y)
+        self._drag_moved = False
         try:
             self.input.focus_force()
         except tk.TclError:
             pass
         focus_window(self.input)   # OS 层焦点, 保证快捷键可用
 
+    def _drag_threshold(self) -> float:
+        """按下→松开的累计位移超过该值才算拖动, 否则按点击处理(防止手抖误判)。"""
+        return 6.0 * max(1.0, self.scale)
+
     def _on_drag(self, event):
         if not self._drag:
             return
         dx = event.x_root - self._drag[0]
         dy = event.y_root - self._drag[1]
+        if not self._drag_moved and abs(dx) + abs(dy) < self._drag_threshold():
+            return                      # 未超阈值: 不搬窗口, 保留为点击
+        self._drag_moved = True
         if self.cfg.get("dock_taskbar"):
             # 嵌入模式: 只在任务栏条带内左右滑动
             bx, by, bw, bh = self.screen.taskbar_band(event.x_root, event.y_root)
@@ -1238,16 +1622,48 @@ class StockBar:
         dx = event.x_root - self._drag[0]
         dy = event.y_root - self._drag[1]
         self._drag = None
+        moved = self._drag_moved or (abs(dx) + abs(dy) >= self._drag_threshold())
+        self._drag_moved = False
         was_pressed = self._pressed
         self._pressed = False
         self._render_bar(force=was_pressed)
-        if abs(dx) + abs(dy) >= 4:
+        if moved:
             self.cfg["window_pos"] = {"x": self._x, "y": self._y}
             if self.cfg.get("dock_taskbar"):
                 self.cfg["dock_pos"] = {"x": self._x, "y": self._y}   # 记忆嵌入位置
             self.save_config()
             self._restack_bar()
         elif True:
+            if self.cfg.get("appearance") == "multi":
+                # 多股样式: 个股行=把这一行换成自选里的下一只(其它行不变) | 持仓行=切换 涨幅/金额 | 上证行=无
+                row = self._row_at(event.y_root - self._y)
+                if row is None:
+                    self._hide_card()
+                    return
+                if row["kind"] == "stock":
+                    slot = row.get("slot")
+                    if not isinstance(slot, int) or not (0 <= slot < len(self._multi_slots)):
+                        slot = (self._multi_slots.index(row["code"])
+                                if row["code"] in self._multi_slots else self._multi_focus)
+                    self._multi_focus = slot
+                    changed = self._multi_cycle_slot(slot, 1)
+                    new_code = self._multi_slots[slot] if self._multi_slots else row["code"]
+                    if changed:
+                        self._flash["pick"] = time.time() + 0.28
+                    self._hide_card()
+                    self._set_hover_row("stock", new_code)
+                    self._render_bar(force=True)
+                    self._show_card()          # 换成新股票后立即显示它的卡片
+                    if changed:
+                        self.root.after(320, self._safe_render)
+                elif row["kind"] == "pnl":
+                    self._hide_card()
+                    self._set_hover_row("pnl", "")
+                    self._toggle_pnl_display()
+                    self._show_card()
+                else:
+                    self._hide_card()
+                return
             # 分区点击: 个股段=切换股票 | 持仓段=切换 涨幅/金额 | 指数段=无
             rel = event.x_root - self._x
             idx_left = self._index_zone_left or self._w
@@ -1259,10 +1675,55 @@ class StockBar:
 
     def _on_menu(self, event):
         self._hide_card()
+        if self.cfg.get("appearance") == "multi":
+            # 右键某行先把当前焦点切到这一行(不换股), 菜单/AI 研判就以该股为目标
+            row = self._row_at(event.y_root - self._y)
+            if row is not None and row["kind"] == "stock":
+                slot = row.get("slot")
+                if isinstance(slot, int) and 0 <= slot < len(self._multi_slots):
+                    self._multi_focus = slot
+                    self._sync_pick_from_multi()
+                    self._set_hover_row("stock", row["code"])
+                    self._render_bar(force=True)
+            elif row is not None and row["kind"] == "pnl":
+                self._set_hover_row("pnl", "")
         self._show_menu(event.x_root, event.y_root)
 
     def _switch(self, delta: int):
         if not self.pick_codes:
+            return
+        if self.cfg.get("appearance") == "multi":
+            # 多股样式: 快捷键只把"焦点行"这一只换成自选里的上一只/下一只, 其它行不变
+            slots = self._visible_pick_codes()
+            if not slots:
+                return
+            slot = int(getattr(self, "_multi_focus", 0) or 0)
+            if not (0 <= slot < len(slots)):
+                slot = 0
+            # 鼠标正悬停在某个个股行时, 方向键换的就是这一行(和 T/1/2/3 的悬停目标一致)
+            if self._hovering and self._hover_zone == "stock":
+                hk = getattr(self, "_hover_row_key", None)
+                if hk and hk[0] == "stock" and hk[1] in slots:
+                    slot = slots.index(hk[1])
+            old_code = slots[slot]
+            old_hover = getattr(self, "_hover_row_key", None)
+            if not self._multi_cycle_slot(slot, delta):
+                return
+            new_code = self._multi_slots[slot]
+            self._flash["pick"] = time.time() + 0.28
+            if self._hovering and self._hover_zone == "stock":
+                # 悬停的就是被换掉的那行: 卡片跟着换成的新股票(鼠标没动时轮询不会抢回)
+                if old_hover == ("stock", old_code):
+                    self._set_hover_row("stock", new_code)
+                elif old_hover and old_hover[0] == "stock":
+                    self._set_hover_row("stock", old_hover[1])
+                self._hide_card()
+                self._render_bar(force=True)
+                self._show_card()
+            else:
+                self._hide_card()
+                self._render_bar(force=True)
+            self.root.after(320, lambda: self._render_bar(force=True))
             return
         self.pick_index = (self.pick_index + delta) % len(self.pick_codes)
         self._hide_card()
@@ -1274,7 +1735,7 @@ class StockBar:
         """快捷键 T: 竞价评分卡 + 立即 AI 研判(需悬浮行情条上)。"""
         if not self._hovering:
             return
-        code = self._current_pick_code()
+        code = self._hover_target_code()
         if not code:
             return
         self._card.code = code
@@ -1286,7 +1747,7 @@ class StockBar:
         仅在鼠标悬浮行情条上时生效; 鼠标移开卡片照常消失。"""
         if not self._hovering:
             return
-        code = self._current_pick_code()
+        code = self._hover_target_code()
         if not code:
             return
         self._card.code = code
@@ -1323,11 +1784,35 @@ class StockBar:
         self.save_config()
 
     def _select_pick(self, code: str):
-        if code in self.pick_codes:
-            self.pick_index = self.pick_codes.index(code)
+        if code not in self.pick_codes:
+            return
+        if self.cfg.get("appearance") == "multi":
+            slots = self._visible_pick_codes()
+            if not slots:
+                return
+            slot = int(getattr(self, "_multi_focus", 0) or 0)
+            if not (0 <= slot < len(slots)):
+                slot = 0
+            if code in slots:
+                slot = slots.index(code)        # 已在列表里: 只切焦点, 不动任何行
+            else:
+                self._multi_slots[slot] = code  # 不在列表里: 换掉焦点行, 其它行不变
+            self._multi_focus = slot
+            self._sync_pick_from_multi()
             self._flash["pick"] = time.time() + 0.28
             self._hide_card()
+            if self._hovering:
+                self._set_hover_row("stock", code)
             self._render_bar(force=True)
+            if self._hovering:
+                self._show_card()
+            self.root.after(320, self._safe_render)
+            return
+        self.pick_index = self.pick_codes.index(code)
+        self._flash["pick"] = time.time() + 0.28
+        self._hide_card()
+        self._render_bar(force=True)
+        self.root.after(320, self._safe_render)
 
     # ---------- 悬停 ----------
     def _poll_mouse(self):
@@ -1335,6 +1820,8 @@ class StockBar:
             if not self.root.winfo_exists():
                 return
             px, py = self.root.winfo_pointerxy()
+            pointer_moved = (px, py) != getattr(self, "_last_pointer", None)
+            self._last_pointer = (px, py)
             x, y, w, h = self.bar_rect()
             on_bar = x <= px <= x + w and y <= py <= y + h
             # 鼠标在卡片上也算"未离开"(否则无法点击卡片里的按钮),
@@ -1348,20 +1835,42 @@ class StockBar:
                 except tk.TclError:
                     pass
             if on_bar:
-                rel = px - x
-                if rel >= (self._index_zone_left or w):
-                    zone = "index"
-                elif self._zone_pnl_left is not None and rel >= self._zone_pnl_left:
-                    zone = "pnl"
+                rowkey = None
+                if self.cfg.get("appearance") == "multi":
+                    resolved = self._resolve_multi_hover(py - y, pointer_moved)
+                    if resolved is None:
+                        # 分隔线/内边距: 仍在条上, 但不改变当前焦点
+                        zone = self._hover_zone
+                        code = self._hover_code
+                    else:
+                        zone, code = resolved
+                        rowkey = resolved
                 else:
-                    zone = "pick"
+                    rel = px - x
+                    if rel >= (self._index_zone_left or w):
+                        zone = "index"
+                    elif self._zone_pnl_left is not None and rel >= self._zone_pnl_left:
+                        zone = "pnl"
+                    else:
+                        zone = "pick"
+                    code = (self._current_pick_code() if zone == "pick"
+                            else self.index_code if zone == "index" else "")
                 if not self._hovering:
                     self._hovering = True
                     self._hover_zone = zone
+                    self._hover_code = code
+                    if rowkey is not None:
+                        self._hover_row_key = rowkey
                     self._render_bar(force=True)
                     self._schedule_card()
-                elif zone != self._hover_zone:
+                elif (zone != self._hover_zone or code != getattr(self, "_hover_code", "")
+                      or (rowkey is not None and rowkey != self._hover_row_key)):
                     self._hover_zone = zone
+                    self._hover_code = code
+                    if rowkey is not None:
+                        self._hover_row_key = rowkey
+                    if self.cfg.get("appearance") == "multi":
+                        self._render_bar(force=True)
                     if self._card and self._card.visible:
                         self._show_card()
             elif on_card:
@@ -1372,6 +1881,8 @@ class StockBar:
             else:
                 if self._hovering:
                     self._hovering = False
+                    self._hover_row_key = None
+                    self._hover_code = ""
                     self._cancel_hover()
                     self._render_bar(force=True)
                 if self._card and self._card.visible:
@@ -1403,7 +1914,10 @@ class StockBar:
         if self._hover_zone == "pnl":
             self._card.show_holdings()      # 持仓段: 真实持仓总览
             return
-        code = self.index_code if self._hover_zone == "index" else self._current_pick_code()
+        if self.cfg.get("appearance") == "multi" and self._hover_zone == "stock":
+            code = getattr(self, "_hover_code", "") or self._current_pick_code()
+        else:
+            code = self.index_code if self._hover_zone == "index" else self._current_pick_code()
         if not code or code not in self.quotes:
             return
         self._card.show(code)
@@ -1558,6 +2072,18 @@ class StockBar:
             if old is not None and abs(old - new.pct) > 1e-9:
                 self._flash[role] = now + 0.22
             self._last_vals[role] = new.pct
+        if self.cfg.get("appearance") == "multi":
+            for code in self._visible_pick_codes():
+                if code == self._current_pick_code():
+                    continue
+                new = quotes.get(code)
+                if new is None:
+                    continue
+                role = "pick:" + code
+                old = self._last_vals.get(role)
+                if old is not None and abs(old - new.pct) > 1e-9:
+                    self._flash[role] = now + 0.22
+                self._last_vals[role] = new.pct
         pnl = self._pnl_display_value()
         if pnl is not None and self._last_vals.get("pnl") is not None:
             if abs(self._last_vals["pnl"] - pnl) > 1e-9:
@@ -1964,8 +2490,11 @@ class StockBar:
         items.append({"type": "check", "label": "窗口置顶", "checked": bool(self.cfg["topmost"]),
                       "checked_fn": lambda: bool(self.cfg["topmost"]),
                       "command": self.toggle_topmost})
-        items.append({"type": "check", "label": "嵌入任务栏（左）",
+        multi_mode = self.cfg.get("appearance") == "multi"
+        items.append({"type": "check",
+                      "label": "嵌入任务栏（左）" + ("（多股样式不支持）" if multi_mode else ""),
                       "checked": bool(self.cfg.get("dock_taskbar")),
+                      "disabled": multi_mode,
                       "checked_fn": lambda: bool(self.cfg.get("dock_taskbar")),
                       "command": self.toggle_dock})
         items.append({"type": "sep"})
@@ -1993,7 +2522,14 @@ class StockBar:
         return save_config(self.cfg)
 
     def apply_settings(self):
+        was_docked = bool(self.cfg.get("dock_taskbar"))
+        prev_appearance = getattr(self, "_active_appearance", "")
         self.cfg = normalize_config(self.cfg)
+        entering_multi = (self.cfg.get("appearance") == "multi" and prev_appearance != "multi")
+        if self.cfg.get("appearance") != "multi":
+            self._rows = []
+            self._hover_row_key = None
+            self._hover_code = ""
         self.save_config()
         self.pal = palette(self.cfg["theme"], self.cfg["cn_colors"])
         self.fonts = Fonts(self.root, self.cfg["font_size"])
@@ -2010,6 +2546,10 @@ class StockBar:
         except tk.TclError:
             pass
         self._load_lists()
+        if self.cfg.get("appearance") == "multi":
+            # 刚打开多股: 按"持仓股优先"重新排; 其余设置变更保留现有行
+            self._sync_multi_slots(reset=entering_multi)
+        self._active_appearance = self.cfg.get("appearance", "")
         self._bar_sig = None
         # 设置变更后让已打开的自定义窗口刷新 palette(尤其是红涨绿跌切换)
         for dlg in list((getattr(self, "_dialogs", {}) or {}).values()):
@@ -2019,6 +2559,8 @@ class StockBar:
                 pass
         # 透明度/文字色键由 _render_bar 按需设置, 并在必要时恢复层级
         self._render_bar(force=True)
+        if was_docked and not self.cfg.get("dock_taskbar") and self.cfg.get("appearance") == "multi":
+            self.move_to_corner()        # 切到多股样式: 退出任务栏嵌入, 回到浮动位置
         self._restart_worker()
         if restack:
             self._restack_bar()
@@ -2318,6 +2860,17 @@ class StockBar:
 
     def open_detail_hover(self):
         """Enter: 按当前悬停分区打开个股/指数大窗口, 持仓段打开持仓设置。"""
+        if self.cfg.get("appearance") == "multi" and getattr(self, "_hover_row_key", None):
+            kind, code = self._hover_row_key
+            if kind == "pnl":
+                self.open_holdings()
+                return
+            if kind == "index":
+                self.open_stock_detail(self.index_code)
+                return
+            if kind == "stock":
+                self.open_stock_detail(code or self._current_pick_code())
+                return
         if self._hover_zone == "pnl":
             self.open_holdings()
         elif self._hover_zone == "index":
@@ -2389,6 +2942,12 @@ class StockBar:
         return self.screen.clamp(x, y, w, h)
 
     def set_dock(self, enabled: bool):
+        if enabled and self.cfg.get("appearance") == "multi":
+            # 多股样式不支持嵌入任务栏
+            self.cfg["dock_taskbar"] = False
+            self._render_bar(force=True)
+            self.save_config()
+            return
         self.cfg["dock_taskbar"] = bool(enabled)
         # 先渲染(把 alpha/色键等属性变化落定), 再移动:
         # Tk 的 geometry() 是异步的, 属性变化会把未落地的移动请求弄丢
@@ -2417,7 +2976,15 @@ class StockBar:
     # ---------- 复制 ----------
     def copy_quotes(self):
         lines = [f"{APP_NAME}  {time.strftime('%Y-%m-%d %H:%M:%S')}"]
-        for code in [self._current_pick_code(), self.index_code]:
+        multi = self.cfg.get("appearance") == "multi"
+        codes = self._visible_pick_codes() if multi else [self._current_pick_code()]
+        if self.index_code:
+            codes = list(codes) + [self.index_code]
+        seen = set()
+        for code in codes:
+            if not code or code in seen:
+                continue
+            seen.add(code)
             q = self.quotes.get(code)
             if not q:
                 continue
@@ -2431,6 +2998,12 @@ class StockBar:
                     dpnl = D.day_pnl_of(h.get("trades"), q.price, q.prev_close,
                                         quote_time=q.time)
                     lines.append(f"    持仓 {pos.lots}手  当日盈亏 {D.fmt_money_signed(dpnl)}")
+        if multi:
+            pnl = self._pnl_display_value()
+            if pnl is not None:
+                ptext = (D.fmt_pct(pnl) if self.cfg.get("pnl_display", "money") == "pct"
+                         else D.fmt_money_signed(pnl))
+                lines.append(f"持仓合计 {ptext}")
         try:
             self.input.clipboard_clear()
             self.input.clipboard_append("\n".join(lines))

@@ -234,7 +234,7 @@ class Switch(tk.Canvas):
         self.delete("all")
         w, h = self.w, self.h
         r = h / 2
-        if self.value:
+        if self.value and self.enabled:
             track = self.pal["accent"] if self._hover else self.pal["accent"]
         else:
             track = self.pal["track"]
@@ -254,6 +254,111 @@ class Switch(tk.Canvas):
         self.enabled = bool(flag)
         try:
             self.config(cursor="hand2" if self.enabled else "arrow")
+        except tk.TclError:
+            pass
+
+
+# ---------------- 数字步进 ----------------
+class Stepper(tk.Frame):
+    """[−] [可输入数字] [+]: 仅接受整数, 超界自动夹紧, 可禁用。"""
+
+    def __init__(self, master, value, minimum, maximum, command, pal, fonts, scale=1.0,
+                 bg=None):
+        self.pal = pal
+        self.scale = scale
+        self.command = command
+        self.min = int(minimum)
+        self.max = max(self.min, int(maximum))
+        self.value = max(self.min, min(self.max, int(value)))
+        self.enabled = True
+        bg = bg or pal["panel_alt"]
+        super().__init__(master, bg=bg, highlightthickness=0, bd=0)
+        self.var = tk.StringVar(master=self, value=str(self.value))
+        self.btn_dec = CanvasButton(self, "−", lambda: self._step(-1), pal, fonts,
+                                    kind="ghost", width=26, height=28,
+                                    scale=scale, bg=bg)
+        self.btn_inc = CanvasButton(self, "+", lambda: self._step(1), pal, fonts,
+                                    kind="ghost", width=26, height=28,
+                                    scale=scale, bg=bg)
+        self.entry = tk.Entry(self, textvariable=self.var, width=3, justify="center",
+                              bg=pal["field"], fg=pal["text"], insertbackground=pal["text"],
+                              relief="flat", bd=0, highlightthickness=1,
+                              highlightbackground=pal["border"], highlightcolor=pal["accent"],
+                              disabledbackground=pal["field"], disabledforeground=pal["faint"],
+                              font=fonts.num(-1, False))
+        self.entry._skip_autosave = True       # 不受设置页"打字即保存"接管
+        self.btn_dec.pack(side="left")
+        self.entry.pack(side="left", padx=int(3 * scale), ipady=int(4 * scale))
+        self.btn_inc.pack(side="left")
+        self.entry.bind("<Return>", self._on_return)
+        self.entry.bind("<FocusOut>", lambda e: self.commit())
+        self.entry.bind("<Up>", lambda e: self._step(1))
+        self.entry.bind("<Down>", lambda e: self._step(-1))
+        self.entry.bind("<KeyRelease>", self._on_key)
+
+    def _clamp(self, v):
+        return max(self.min, min(self.max, int(v)))
+
+    def _emit(self):
+        if callable(self.command):
+            self.command(self.value)
+
+    def _set_value(self, v, notify=True):
+        v = self._clamp(v)
+        changed = v != self.value
+        self.value = v
+        self.var.set(str(v))
+        if notify and changed:
+            self._emit()
+        return changed
+
+    def _step(self, delta):
+        if not self.enabled:
+            return "break"
+        self._set_value(self.value + delta, notify=True)
+        return "break"
+
+    def _on_return(self, _event=None):
+        self.commit()
+        return "break"
+
+    def _on_key(self, _event=None):
+        # 打字: 只要当前输入是范围内整数就立即生效
+        if not self.enabled:
+            return
+        s = self.var.get().strip()
+        if not s.isdigit():
+            return
+        v = int(s)
+        if v < self.min or v > self.max:
+            return
+        if v != self.value:
+            self.value = v
+            self._emit()
+
+    def commit(self):
+        if not self.enabled:
+            return
+        try:
+            v = int(self.var.get().strip())
+        except ValueError:
+            v = self.value
+        self._set_value(v, notify=True)
+
+    def set(self, value):
+        self.value = self._clamp(value)
+        self.var.set(str(self.value))
+
+    def set_range(self, minimum, maximum):
+        self.min = int(minimum)
+        self.max = max(self.min, int(maximum))
+        self.value = self._clamp(self.value)
+        self.var.set(str(self.value))
+
+    def set_enabled(self, flag):
+        self.enabled = bool(flag)
+        try:
+            self.entry.config(state="normal" if self.enabled else "disabled")
         except tk.TclError:
             pass
 
@@ -463,11 +568,14 @@ class MenuPopup(tk.Toplevel):
                               w - self.pad - 8 * self.scale, (y1 + y2) / 2,
                               fill=self.pal["border_soft"])
                 continue
-            if idx == self._hover:
+            if idx == self._hover and not it.get("disabled"):
                 draw_round_rect(c, 4 * self.scale, y1 + 2, w - 4 * self.scale, y2 - 2,
                                 7 * self.scale, self.pal["menu_hover"], "", 1)
-            color = (self.pal["pos"] if it.get("danger")
-                     else self.pal["accent"] if it.get("accent") else self.pal["text"])
+            if it.get("disabled"):
+                color = self.pal["faint"]
+            else:
+                color = (self.pal["pos"] if it.get("danger")
+                         else self.pal["accent"] if it.get("accent") else self.pal["text"])
             x = self.pad + 10 * self.scale
             if it["type"] == "check":
                 if it.get("checked"):
@@ -497,6 +605,8 @@ class MenuPopup(tk.Toplevel):
 
     def _on_motion(self, event):
         idx = self._index_at(event.y)
+        if idx is not None and self.items[idx].get("disabled"):
+            idx = None
         if idx != self._hover:
             self._hover = idx
             self._draw()
@@ -552,6 +662,8 @@ class MenuPopup(tk.Toplevel):
         if idx is None:
             return
         it = self.items[idx]
+        if it.get("disabled"):
+            return
         if it["type"] == "sub":
             self._open_sub(idx)
             return
