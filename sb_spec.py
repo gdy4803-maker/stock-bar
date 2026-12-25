@@ -14,6 +14,7 @@ import datetime as _dt
 import math
 import os
 import sqlite3
+from decimal import Decimal, ROUND_HALF_UP
 
 import numpy as np
 
@@ -195,3 +196,62 @@ def slot_budget(equity: float, init: float, slots: int) -> float:
     if equity < 2.0 * init:
         return init / slots
     return equity / slots
+
+
+# ---------------- 涨跌停 / ST 规则 ----------------
+def is_st_name(name: str) -> bool:
+    """股票名称是否带 ST / *ST / SST（风险警示）。"""
+    s = str(name or "").upper().replace(" ", "").replace("　", "")
+    return "ST" in s
+
+
+def limit_ratio(code: str, name: str = "") -> float:
+    """按板块确定涨跌幅限制比例。
+
+    主板 10%（含 ST/*ST，当前主板 ST 涨跌停同为 10%）；创业板 / 科创板 20%（含 ST）；
+    北交所 30%。（新股无涨跌幅限制的极少数情况不进入本策略：候选要求 ≥121 根日线）
+    """
+    c = str(code or "").lower()
+    if c.startswith(("sz300", "sz301", "sh688", "sh689")):
+        return 0.20
+    if c.startswith("bj"):
+        return 0.30
+    return 0.10
+
+
+def limit_prices(code: str, prev_close: float, name: str = ""):
+    """按昨收算涨跌停价：round(昨收 × (1 ± 比例), 2)，交易所口径四舍五入。
+
+    返回 (涨停价, 跌停价)；昨收无效时返回 (0.0, 0.0)。
+    """
+    try:
+        p = Decimal(str(prev_close))
+    except Exception:
+        return 0.0, 0.0
+    if p <= 0:
+        return 0.0, 0.0
+    r = Decimal(str(limit_ratio(code, name)))
+    one = Decimal("1")
+    q = Decimal("0.01")
+    up = (p * (one + r)).quantize(q, rounding=ROUND_HALF_UP)
+    down = (p * (one - r)).quantize(q, rounding=ROUND_HALF_UP)
+    return float(up), float(down)
+
+
+def prev_close_from_db(base_dir: str, code: str, date: str | None = None) -> float:
+    """从行情库取 date 之前最后一个交易日的原始收盘价（不复权），取不到返回 0。"""
+    path = _db_path(base_dir)
+    if not path or not os.path.exists(path):
+        return 0.0
+    date = str(date or _dt.date.today().isoformat())
+    try:
+        con = sqlite3.connect(path, timeout=10)
+        try:
+            row = con.execute(
+                "SELECT raw_c FROM bars WHERE code=? AND date<? ORDER BY date DESC LIMIT 1",
+                (str(code), date)).fetchone()
+            return float(row[0] or 0.0) if row else 0.0
+        finally:
+            con.close()
+    except Exception:
+        return 0.0

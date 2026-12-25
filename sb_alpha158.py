@@ -15,11 +15,13 @@ from tkinter import messagebox, ttk
 
 from sb_ui import BaseDialog
 from sb_widgets import setup_ttk
+import sb_spec as SP
 
 PICKS_FILE = "alpha158_picks_latest.json"
 UNIVERSE_FILE = "mainboard_universe.json"
 ENGINE_FILE = "alpha158_engine.py"
 STOP_PCT = 7.0
+MIN_PRICE = 2.0
 
 
 class Alpha158Window(BaseDialog):
@@ -160,12 +162,16 @@ class Alpha158Window(BaseDialog):
             name = self.names.get(code, "")
             price = float(p.get("raw_close") or 0)
             stop = price * (1 - STOP_PCT / 100.0)
-            limit_up = round(price * 1.10 + 1e-8, 2) if price > 0 else 0.0
+            limit_up = SP.limit_prices(code, price, name)[0] if price > 0 else 0.0
             live = (getattr(self.app, "quotes", {}) or {}).get(code)
             at_limit = bool(live is not None and limit_up > 0
-                            and float(getattr(live, "price", 0) or 0) >= limit_up - 1e-6)
+                            and float(getattr(live, "price", 0) or 0) >= limit_up - 0.005)
             tag = "pick" if code in picks else "normal"
-            if at_limit:
+            if SP.is_st_name(name):
+                state = "ST不买"
+            elif price <= 0 or price < MIN_PRICE:
+                state = "低价不买"
+            elif at_limit:
                 state = "涨停不可买"
             else:
                 state = "入选" if code in picks else "候选"
@@ -174,8 +180,8 @@ class Alpha158Window(BaseDialog):
                 "%.2f" % float(p.get("vol20") or 0), "%.3f" % price,
                 "%.3f" % price, "%.3f" % stop, "%.3f" % limit_up, state), tags=(tag,))
         self.status.configure(text="已加载 %s；双击候选可加入自选。" % os.path.basename(path))
-        self.var_detail.set("信号日 %s；计划买入按次日开盘执行，止损 -%.0f%%。"
-                            % (self.data.get("signal_date") or "--", STOP_PCT))
+        self.var_detail.set("信号日 %s；计划买入按次日开盘执行，低于 %.0f 元不买，止损 -%.0f%%。"
+                            % (self.data.get("signal_date") or "--", MIN_PRICE, STOP_PCT))
 
     def _selected_code(self):
         sel = self.tree.selection()

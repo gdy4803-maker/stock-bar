@@ -218,6 +218,7 @@ class Alpha158Job:
                     today, today_count, errors)
             self._emit(stage=stage, today_count=today_count, sync_errors=errors)
             p2 = self._run(engine + ["select", "--db", db, "--models", models,
+                                     "--exclude-st", "--min-price", "2.0",
                                      "--out", os.path.join(self.base_dir, PICKS_FILE)], timeout=300)
             out2 = (p2.stdout or "") + (p2.stderr or "")
             if p2.returncode != 0:
@@ -256,7 +257,8 @@ class Alpha158Job:
             return 0
         try:
             proc = self._run(engine + ["select", "--db", db, "--models", models,
-                                       "--top", "40", "--lowvol", "5",
+                                       "--top", "40", "--lowvol", "5", "--exclude-st",
+                                       "--min-price", "2.0",
                                        "--out", os.path.join(self.base_dir, SPEC_PICKS_FILE)],
                              timeout=600)
             if proc.returncode != 0:

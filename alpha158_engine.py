@@ -122,6 +122,39 @@ def _model_for_date(bundle, date):
     return chosen[0], bundle["models"][chosen[0]]
 
 
+def _is_st_name(name):
+    s = str(name or "").upper().replace(" ", "").replace("　", "")
+    return "ST" in s
+
+
+def _load_universe_names(db_path=None):
+    """从 mainboard_universe.json 读取 code -> 名称（优先数据目录 / 当前目录 / 脚本目录）。"""
+    cands = []
+    base = os.path.dirname(os.path.abspath(db_path)) if db_path else ""
+    if base:
+        cands.append(os.path.join(base, "mainboard_universe.json"))
+    cands += [os.path.join(os.getcwd(), "mainboard_universe.json"),
+              os.path.join(HERE, "mainboard_universe.json")]
+    seen = set()
+    for p in cands:
+        if not p or p in seen or not os.path.exists(p):
+            continue
+        seen.add(p)
+        try:
+            with open(p, encoding="utf-8-sig") as f:
+                data = json.load(f)
+            rows = data.get("stocks") if isinstance(data, dict) else data
+            names = {}
+            for s in (rows or []):
+                if isinstance(s, dict) and s.get("code"):
+                    names[str(s["code"]).lower()] = str(s.get("name") or "")
+            if names:
+                return names
+        except Exception:
+            continue
+    return {}
+
+
 def select(args):
     con = connect(args.db)
     with open(args.models, "rb") as f:
@@ -130,8 +163,14 @@ def select(args):
     signal_date = args.date or last_date
     block, model = _model_for_date(bundle, signal_date)
     names = list(bundle["feature_names"])
+    exclude_st = bool(getattr(args, "exclude_st", False))
+    min_price = max(0.0, float(getattr(args, "min_price", 0.0) or 0.0))
+    universe_names = _load_universe_names(args.db)
     rows = []
     for code, in con.execute("SELECT DISTINCT code FROM bars ORDER BY code"):
+        stock_name = universe_names.get(str(code).lower(), "")
+        if exclude_st and _is_st_name(stock_name):
+            continue
         bars = list(con.execute(
             "SELECT date,raw_o,raw_c,raw_h,raw_l,raw_v,raw_amt,q_o,q_c,q_h,q_l "
             "FROM bars WHERE code=? AND date<=? ORDER BY date DESC LIMIT ?",
@@ -142,6 +181,9 @@ def select(args):
         if str(bars[0][0]) != str(signal_date):
             continue
         bars.reverse()
+        raw_close_today = float(bars[-1][2] or 0.0)
+        if raw_close_today <= 0 or (min_price > 0 and raw_close_today < min_price):
+            continue
         b = bars[-1]
         raw_c = np.array([x[2] for x in bars], dtype="float64")
         adj_c = np.array([x[8] for x in bars], dtype="float64")
@@ -163,7 +205,7 @@ def select(args):
         rets = np.diff(c[-22:]) / c[-22:-1]
         vol20 = float(np.std(rets) * 100)
         score = float(model.predict(mat[-1:])[0])
-        rows.append({"code": code, "date": b[0], "score": score, "vol20": vol20,
+        rows.append({"code": code, "name": stock_name, "date": b[0], "score": score, "vol20": vol20,
                      "raw_close": raw_c[-1], "qfq_close": c[-1],
                      "prev_raw_close": raw_c[-2] if len(raw_c) > 1 else 0.0})
     rows.sort(key=lambda x: -x["score"])
@@ -199,6 +241,9 @@ def main():
     s.add_argument("--date", default=None)
     s.add_argument("--top", type=int, default=20)
     s.add_argument("--lowvol", type=int, default=5)
+    s.add_argument("--exclude-st", action="store_true", help="过滤名称含 ST / *ST 的股票")
+    s.add_argument("--min-price", type=float, default=2.0,
+                   help="过滤信号日收盘价低于该价格的股票（默认 2 元，0 关闭）")
     s.add_argument("--out", default=None)
     s.set_defaults(func=select)
     y = sub.add_parser("sync")

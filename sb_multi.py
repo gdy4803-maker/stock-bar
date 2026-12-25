@@ -34,6 +34,7 @@ SESSION_DIR = "paper_sessions"
 _REFRESH_SAVE_TS = {}          # 会话 id -> 上次因刷新落盘的时间戳（刷新落盘限频 15 秒）
 INDEX_FILE = "paper_sessions.json"
 PICKS_FILE = "alpha158_picks_latest.json"
+ALPHA158_MIN_PRICE = 2.0
 
 DEFAULT_SESSIONS = (
     {"id": "alpha158", "name": "Alpha158 低波5", "algo": "alpha158",
@@ -257,6 +258,21 @@ class PaperSession:
             return min(float(self.cfg["per_trade_amount"]), self.state["cash"])
         return max(0.0, self.total_equity() * float(self.cfg["per_trade_pct"]) / 100.0)
 
+    def _quote_limits(self, code, quote, date=None, name=""):
+        """涨跌停价：优先用昨收按板块规则现算，缺失再退回行情自带的涨跌停价。"""
+        if quote is None:
+            return 0.0, 0.0
+        nm = str(getattr(quote, "name", "") or name or "")
+        prev = _f(getattr(quote, "prev_close", 0.0), 0.0)
+        if prev <= 0:
+            prev = SP.prev_close_from_db(self.base_dir, code, date)
+        if prev > 0:
+            lu, ld = SP.limit_prices(code, prev, nm)
+            if lu > 0 and ld > 0:
+                return lu, ld
+        return (_f(getattr(quote, "limit_up", 0.0), 0.0),
+                _f(getattr(quote, "limit_down", 0.0), 0.0))
+
     def buy(self, code, name, price, date=None, budget=None, stop_pct=None, reason="手动买入",
             quote=None):
         date = str(date or _today())
@@ -267,9 +283,9 @@ class PaperSession:
         if price <= 0:
             self._reject(code, price, "无有效价格")
             return False
-        limit_up = _f(getattr(quote, "limit_up", 0.0), 0.0) if quote is not None else 0.0
-        if limit_up > 0 and price >= limit_up - 1e-6:
-            self._reject(code, price, "涨停不可买", "涨停价 %.3f" % limit_up)
+        limit_up, _ = self._quote_limits(code, quote, date, name)
+        if limit_up > 0 and price >= limit_up - 0.005:
+            self._reject(code, price, "涨停不可买", "涨停价 %.2f" % limit_up)
             return False
         if self.cfg["pool"] and code not in self.cfg["pool"]:
             self._reject(code, price, "不在股票池", code)
@@ -326,9 +342,9 @@ class PaperSession:
         if price <= 0:
             self._reject(code, price, "无有效价格")
             return False
-        limit_down = _f(getattr(quote, "limit_down", 0.0), 0.0) if quote is not None else 0.0
-        if limit_down > 0 and price <= limit_down + 1e-6:
-            self._reject(code, price, "跌停不可卖", "跌停价 %.3f" % limit_down)
+        _, limit_down = self._quote_limits(code, quote, date, p.get("name") or "")
+        if limit_down > 0 and price <= limit_down + 0.005:
+            self._reject(code, price, "跌停不可卖", "跌停价 %.2f" % limit_down)
             return False
         shares = _i(p.get("shares"), 0)
         slip = price * (1.0 - _f(self.cfg["slippage_bps"]) / 10000.0)
@@ -373,7 +389,8 @@ class PaperSession:
                 except Exception:
                     held = 0
                 if held >= hold:
-                    self.sell(code, price, date, "持有满 %d 日" % hold)
+                    self.sell(code, price, date, "持有满 %d 日" % hold,
+                              quote=quotes.get(code) if quotes else None)
 
 
 class SpecSession(PaperSession):
@@ -389,6 +406,9 @@ class SpecSession(PaperSession):
     5. 单笔预算 = 本金/10；总资产翻倍后改按 总资产/10（保本金，用利润跑）
     6. 信号必须是上一交易日的（信号日 != 上一交易日 → 不交易）
     7. 低价股过滤：开盘价 < cfg["min_price"]（默认 2 元）不买，记入拒单
+    8. ST 过滤：股票名称含 ST / *ST 不买，记入拒单
+    9. 涨跌停：按前收盘价 × 板块涨跌幅比例四舍五入算涨跌停价（主板 10%，含 ST/*ST /
+       创业板科创板 20% / 北交所 30%）；开盘涨停买不进（顺延下一候选），开盘跌停卖不出（次日再试）
     """
 
     def _blank(self):
@@ -530,10 +550,13 @@ class SpecSession(PaperSession):
             px = self._open_px(q)
             if px <= 0:
                 continue
+            name = str(getattr(q, "name", code) or code)
+            if SP.is_st_name(name):
+                self._reject(code, px, "ST股过滤", "名称含 ST：%s" % name)
+                continue
             if min_px > 0 and px < min_px:
                 self._reject(code, px, "低价股过滤", "开盘价 %.2f < %.2f" % (px, min_px))
                 continue
-            name = str(getattr(q, "name", code) or code)
             if self.buy(code, name, px, date=date, budget=budget,
                         reason="规格策略 %s" % (signal_date or date), quote=q):
                 bought += 1
@@ -888,6 +911,13 @@ class MultiPaper:
             q = quotes.get(c) if quotes else None
             price = _f(getattr(q, "price", 0.0), 0.0) if q else 0.0
             name = str(getattr(q, "name", c) or c) if q else c
+            if SP.is_st_name(name):
+                s._reject(c, price, "ST股过滤", "名称含 ST：%s" % name)
+                continue
+            if 0 < price < ALPHA158_MIN_PRICE:
+                s._reject(c, price, "低价股过滤",
+                          "现价 %.2f < %.2f" % (price, ALPHA158_MIN_PRICE))
+                continue
             if price > 0 and s.buy(c, name, price, date=date, reason="Alpha158 %s" % sig, quote=q):
                 bought += 1
         s.state["last_signal_date"] = sig

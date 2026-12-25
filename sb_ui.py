@@ -1698,7 +1698,7 @@ class SettingsWindow(BaseDialog):
             build = (t_reveal or time.perf_counter()) - self._build_start
             total = time.perf_counter() - self._build_start
             if total >= 0.0:   # 每次打开都记一行, 便于排查“点设置卡顿”
-                slow = " ".join("%s=%.2fs" % (n, dt) for n, dt in self._slow_stages)
+                slow = "".join("%s=%.2fs" % (n, dt) for n, dt in self._slow_stages)
                 self.app._log("设置窗口 构建 %.2fs 显示 %.2fs 合计 %.2fs%s"
                               % (build, total - build, total, ("  慢阶段: " + slow) if slow else ""))
         except Exception:
@@ -1746,9 +1746,7 @@ class SettingsWindow(BaseDialog):
         r = self.row(sec, "窗口不透明度")
         Slider(r, int(round(float(self.app.cfg.get("window_opacity", 1.0)) * 100)), 40, 100,
                self._set_window_opacity, pal, self.fonts, scale=S, width=264).pack(side="left", pady=2)
-        tk.Label(r, text="设置/帮助/详细/标签等所有窗口",
-                 bg=pal["panel_alt"], fg=pal["faint"],
-                 font=self.fonts.tiny()).pack(side="left", padx=(10, 0))
+
         self._refresh_multi_count_hint()
 
     def _build_window(self, parent):
@@ -1835,7 +1833,7 @@ class SettingsWindow(BaseDialog):
                                         kind="primary", width=92, height=32, scale=S,
                                         bg=pal["panel_alt"])
         self._btn_shown = False        # 「更新」按钮: 仅有新版本时出现
-        tk.Label(sec, text="自动重启到新版，配置不变", bg=pal["panel_alt"],
+        tk.Label(sec, text=" ", bg=pal["panel_alt"],
                  fg=pal["faint"], font=F.tiny()).pack(
             anchor="w", padx=int(104 * S), pady=(2, 10))
         self.refresh_update_status()
@@ -1848,7 +1846,7 @@ class SettingsWindow(BaseDialog):
         if info:
             return "发现新版本 %s" % info.get("tag", "")
         if getattr(app, "_update_check_state", "") == "fail":
-            return "检查失败（限流/网络），稍后再试"
+            return "检查失败，稍后再试"
         return "已是最新版本"
 
     def refresh_update_status(self):
@@ -2142,7 +2140,7 @@ class SettingsWindow(BaseDialog):
         fee_row("股票佣金", [("stock_rate", "万分之", 6), ("stock_min", "元起收", 6)])
         fee_row("ETF 佣金", [("fund_rate", "万分之", 6), ("fund_min", "元起收", 6)])
         fee_row("卖出印花税", [("stamp_rate", "万分之（仅股票卖出）", 8)])
-        tk.Label(sec, text="费用 = 佣金（不足起收按起收）＋ 卖出印花税（仅股票）",
+        tk.Label(sec, text="费用 = 佣金＋卖出印花税",
                  bg=pal["panel_alt"], fg=pal["faint"],
                  font=self.fonts.tiny()).pack(anchor="w", padx=12, pady=(2, 10))
 
@@ -2178,7 +2176,7 @@ class SettingsWindow(BaseDialog):
 
         self._llm_base_var = field("接口地址", "llm_base")
         self._llm_model_var = field("模型名", "llm_model")
-        self._llm_key_var = field("API Key", "llm_key", "可留空")
+        self._llm_key_var = field("API Key", "llm_key", "")
 
     def _set_llm_provider(self, name: str):
         preset = D.LLM_PRESETS.get(name) or {}
@@ -2205,7 +2203,7 @@ class SettingsWindow(BaseDialog):
             r = self.row(sec, k, label_width=108)
             tk.Label(r, text=v, anchor="w", bg=pal["panel_alt"],
                      fg=pal["text_dim"], font=self.fonts.label()).pack(side="left")
-        tk.Label(sec, text=("按 1 / 2 / 3 换卡片时，鼠标需停在行情条上；移开即关闭。"),
+        tk.Label(sec, text=("按 1 / 2 / 3 换卡片时，鼠标热点需在行情条上"),
                  anchor="w", justify="left", bg=pal["panel_alt"], fg=pal["faint"],
                  font=self.fonts.tiny(), wraplength=int(320 * self.S)).pack(
             fill="x", padx=14, pady=(2, 12))
@@ -2236,7 +2234,7 @@ class SettingsWindow(BaseDialog):
 
     # ---- 回调 ----
     def _bind_autosave(self):
-        """给设置里所有输入框绑定"打字即保存"(防抖 0.6 秒), 不必切焦点。"""
+        """给设置里所有输入框绑定"打字即保存", 不必切焦点。"""
         def walk(w):
             for ch in w.winfo_children():
                 if isinstance(ch, tk.Entry) and not getattr(ch, "_skip_autosave", False):
@@ -3304,7 +3302,7 @@ class ManageStocksWindow(BaseDialog):
         CanvasButton(search, "搜索", self._search_now, pal, self.fonts, kind="primary",
                      width=66, height=32, scale=self.S, bg=pal["panel_alt"]).pack(
             side="left", padx=8, pady=7)
-        tk.Label(search, text="支持名称、代码、拼音首字母；A股/港股/美股/ETF，如 茅台、510300、QQQ",
+        tk.Label(search, text="支持名称、代码、拼音首字母；A股/港股/美股/ETF",
                  bg=pal["panel_alt"], fg=pal["faint"], font=self.fonts.tiny()).pack(side="left", padx=(2, 12))
 
         lists = tk.Frame(body, bg=pal["panel"])
